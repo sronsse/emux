@@ -125,6 +125,13 @@ int main(void)
 	assert(read_pixel(51, 14) == 5);
 	assert(read_pixel(54, 14) == 17);
 
+	/* At the exact top edge both vertices specify V=1. This sloped
+	 * edge formerly accumulated enough round-off to sample row 0.
+	 */
+	textured_triangle(XY(167, 134), XY(186, 134), XY(167, 222), 1, 1, 62);
+	assert(read_pixel(170, 134) == 2);
+	assert(read_pixel(178, 134) == 2);
+
 	/* Raw Gouraud-textured packets carry vertex colors, but the GPU
 	 * ignores them and dithering. A zero color must not black out a
 	 * nonzero texel, including the second triangle of a quad.

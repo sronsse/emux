@@ -952,11 +952,7 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 	float x2;
 	float x1_inc;
 	float x2_inc;
-	float t1;
-	float t2;
-	float lengths[2];
-	float dx;
-	float dy;
+	float height;
 	float f;
 
 	/* Swap second and third vertices if needed */
@@ -978,23 +974,18 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		triangle->v3 = v;
 	}
 
-	/* Calculate line X increments */
+	/* Calculate line X increments. Both edges span the same height. */
+	height = triangle->y2 - triangle->y1;
+	if (!height)
+		return;
 	x1_inc = triangle->x2 - triangle->x1;
-	x1_inc /= triangle->y2 - triangle->y1;
+	x1_inc /= height;
 	x2_inc = triangle->x3 - triangle->x1;
-	x2_inc /= triangle->y3 - triangle->y1;
+	x2_inc /= height;
 
 	/* Initialize X coordinates to first vertex X coordinate */
 	x1 = triangle->x1;
 	x2 = triangle->x1;
-
-	/* Edge lengths are invariant across scanlines. */
-	dx = triangle->x2 - triangle->x1;
-	dy = triangle->y2 - triangle->y1;
-	lengths[0] = sqrtf((dx * dx) + (dy * dy));
-	dx = triangle->x3 - triangle->x1;
-	dy = triangle->y3 - triangle->y1;
-	lengths[1] = sqrtf((dx * dx) + (dy * dy));
 
 	/* Copy render data */
 	l.render_data = triangle->render_data;
@@ -1006,12 +997,10 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		l.x2 = x2;
 		l.y = y;
 
-		/* Compute first line vertex interpolation factor */
-		t1 = triangle->x1 - x1;
-		t2 = triangle->y1 - y;
-		f = sqrtf((t1 * t1) + (t2 * t2));
-		if (lengths[0] != 0.0f)
-			f /= lengths[0];
+		/* Affine progress depends only on the scanline. Deriving it
+		 * from accumulated X can miss an exact texel at an edge.
+		 */
+		f = (y - triangle->y1) / height;
 
 		/* Compute first vertex color */
 		l.c1.r = triangle->c1.r + f * (triangle->c2.r - triangle->c1.r);
@@ -1021,13 +1010,6 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		/* Compute first vertex texture coordinates */
 		l.u1 = triangle->u1 + f * (triangle->u2 - triangle->u1);
 		l.v1 = triangle->v1 + f * (triangle->v2 - triangle->v1);
-
-		/* Compute second line vertex interpolation factor */
-		t1 = triangle->x1 - x2;
-		t2 = triangle->y1 - y;
-		f = sqrtf((t1 * t1) + (t2 * t2));
-		if (lengths[1] != 0.0f)
-			f /= lengths[1];
 
 		/* Compute second vertex color */
 		l.c2.r = triangle->c1.r + f * (triangle->c3.r - triangle->c1.r);
@@ -1060,11 +1042,7 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 	float x2;
 	float x1_inc;
 	float x2_inc;
-	float t1;
-	float t2;
-	float lengths[2];
-	float dx;
-	float dy;
+	float height;
 	float f;
 
 	/* Swap first and second vertices if needed */
@@ -1086,23 +1064,18 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		triangle->v2 = v;
 	}
 
-	/* Calculate line X increments */
+	/* Calculate line X increments. Both edges span the same height. */
+	height = triangle->y1 - triangle->y3;
+	if (!height)
+		return;
 	x1_inc = triangle->x1 - triangle->x3;
-	x1_inc /= triangle->y1 - triangle->y3;
+	x1_inc /= height;
 	x2_inc = triangle->x2 - triangle->x3;
-	x2_inc /= triangle->y2 - triangle->y3;
+	x2_inc /= height;
 
 	/* Initialize X coordinates to third vertex X coordinate */
 	x1 = triangle->x3;
 	x2 = triangle->x3;
-
-	/* Edge lengths are invariant across scanlines. */
-	dx = triangle->x3 - triangle->x1;
-	dy = triangle->y3 - triangle->y1;
-	lengths[0] = sqrtf((dx * dx) + (dy * dy));
-	dx = triangle->x3 - triangle->x2;
-	dy = triangle->y3 - triangle->y2;
-	lengths[1] = sqrtf((dx * dx) + (dy * dy));
 
 	/* Copy render data */
 	l.render_data = triangle->render_data;
@@ -1114,28 +1087,19 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		l.x2 = x2;
 		l.y = y;
 
-		/* Compute first line interpolation factor */
-		t1 = triangle->x3 - x1;
-		t2 = triangle->y3 - y;
-		f = sqrtf((t1 * t1) + (t2 * t2));
-		if (lengths[0] != 0.0f)
-			f /= lengths[0];
+		/* Affine progress depends only on the scanline. Deriving it
+		 * from accumulated X can miss an exact texel at an edge.
+		 */
+		f = (y - triangle->y3) / height;
 
 		/* Compute first vertex color */
 		l.c1.r = triangle->c3.r + f * (triangle->c1.r - triangle->c3.r);
 		l.c1.g = triangle->c3.g + f * (triangle->c1.g - triangle->c3.g);
 		l.c1.b = triangle->c3.b + f * (triangle->c1.b - triangle->c3.b);
 
-		/* Compute second vertex texture coordinates */
+		/* Compute first vertex texture coordinates */
 		l.u1 = triangle->u3 + f * (triangle->u1 - triangle->u3);
 		l.v1 = triangle->v3 + f * (triangle->v1 - triangle->v3);
-
-		/* Compute second line interpolation factor */
-		t1 = triangle->x3 - x2;
-		t2 = triangle->y3 - y;
-		f = sqrtf((t1 * t1) + (t2 * t2));
-		if (lengths[1] != 0.0f)
-			f /= lengths[1];
 
 		/* Compute second vertex color */
 		l.c2.r = triangle->c3.r + f * (triangle->c2.r - triangle->c3.r);
