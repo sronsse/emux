@@ -49,6 +49,7 @@ struct cdrom_frontend {
 	struct msf (*get_msf_from_track)(struct cdrom_frontend *fe, int track);
 	int (*get_sector_from_msf)(struct cdrom_frontend *fe, struct msf *msf);
 	int (*get_track_from_sector)(struct cdrom_frontend *fe, int sect);
+	bool (*get_track_pregap)(struct cdrom_frontend *fe, int track, int *sector);
 	int (*get_first_track_num)(struct cdrom_frontend *fe);
 	int (*get_last_track_num)(struct cdrom_frontend *fe);
 	bool (*read_sector)(struct cdrom_frontend *fe, void *buf, int sect,
@@ -62,6 +63,7 @@ struct msf cdrom_get_msf_from_sector(int sector);
 struct msf cdrom_get_msf_from_track(int track);
 int cdrom_get_sector_from_msf(struct msf *msf);
 int cdrom_get_track_from_sector(int sector);
+bool cdrom_get_track_pregap(int track, int *sector);
 int cdrom_get_first_track_num();
 int cdrom_get_last_track_num();
 bool cdrom_read_sector(void *buf, int sect, enum cdrom_read_mode read_mode);

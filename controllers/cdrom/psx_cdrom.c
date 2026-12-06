@@ -750,6 +750,53 @@ static void cmd_get_locl(struct psx_cdrom *cdrom)
 	cdrom->cmd.resp = INT3;
 }
 
+static void cdrom_update_subq(struct psx_cdrom *cdrom, int track)
+{
+	struct msf track_msf;
+	struct msf sect_msf;
+	int track_loc;
+	int sector = cdrom->loc;
+	int relative;
+	int pregap;
+	int first = cdrom_get_first_track_num();
+	int last = cdrom_get_last_track_num();
+
+	/* Retain the last valid SubQ position on a bad CRC. */
+	if (cdrom_subq_bad_crc(cdrom->loc))
+		return;
+
+	/* The image API's track lookup is keyed to INDEX 01. SubQ instead
+	 * reports the upcoming track while its INDEX 00 pregap passes.
+	 */
+	if (track >= first - 1 && track < last &&
+		cdrom_get_track_pregap(track + 1, &pregap) &&
+		sector >= pregap) {
+		struct msf next_msf = cdrom_get_msf_from_track(track + 1);
+
+		if (sector < cdrom_get_sector_from_msf(&next_msf))
+			track++;
+	}
+	if (track < first || track > last)
+		return;
+
+	sect_msf = cdrom_get_msf_from_sector(cdrom->loc);
+	track_msf = cdrom_get_msf_from_track(track);
+	track_loc = cdrom_get_sector_from_msf(&track_msf);
+	relative = cdrom->loc - track_loc;
+
+	/* Approximate ADR=1 position with the image's track timing. */
+	cdrom->pos.track = track;
+	cdrom->pos.index = relative < 0 ? 0 : 1;
+	if (relative < 0)
+		relative = -relative;
+	cdrom->pos.mm = relative / (SECTORS_PER_SEC * SECS_PER_MIN);
+	cdrom->pos.ss = (relative / SECTORS_PER_SEC) % SECS_PER_MIN;
+	cdrom->pos.sect = relative % SECTORS_PER_SEC;
+	cdrom->pos.amm = sect_msf.m;
+	cdrom->pos.ass = sect_msf.s;
+	cdrom->pos.asect = sect_msf.f;
+}
+
 /* 11h: GetLocP -> INT3(track, index, mm, ss, sect, amm, ass, asect) */
 void cmd_get_locp(struct psx_cdrom *cdrom)
 {
@@ -855,7 +902,10 @@ void cmd_seek(struct psx_cdrom *cdrom)
 		return;
 	}
 
-	/* Seek has finished when the completion response is sent. */
+	/* A complete seek exposes the target's SubQ even before Read/Play.
+	 * GetLocP is used to wait for the drive head at the new audio track.
+	 */
+	cdrom_update_subq(cdrom, cdrom_get_track_from_sector(cdrom->loc));
 	cdrom->stat.state_bits = STATE_NORMAL;
 	resp_fifo_enqueue(cdrom, cdrom->stat.raw);
 	cdrom->cmd.resp = INT2;
@@ -1576,11 +1626,6 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 {
 	uint8_t sector[CDROM_CD_DA_SECTOR_SIZE];
 	enum cdrom_read_mode mode;
-	struct msf track_msf;
-	struct msf sect_msf;
-	struct msf rel_msf;
-	int track_loc;
-	int rel_loc;
 	int track;
 	int size;
 	int off;
@@ -1637,35 +1682,8 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 		size = off + CDROM_M2F1_SECTOR_SIZE;
 	}
 
-	/* The CD controller retains the last valid SubQ position on bad CRC. */
 	track = cdrom_get_track_from_sector(cdrom->loc);
-	if (!cdrom_subq_bad_crc(cdrom->loc)) {
-		/* Retrieve sector MSF equivalent */
-		sect_msf = cdrom_get_msf_from_sector(cdrom->loc);
-
-		/* Retrieve track MSF and location */
-		track_msf = cdrom_get_msf_from_track(track);
-		track_loc = cdrom_get_sector_from_msf(&track_msf);
-
-		/* Compute relative location and MSF equivalent */
-		rel_loc = cdrom->loc - track_loc;
-		rel_msf.m = (rel_loc / SECTORS_PER_SEC) / SECS_PER_MIN;
-		rel_msf.s = (rel_loc / SECTORS_PER_SEC) % SECS_PER_MIN;
-		rel_msf.f = rel_loc % SECTORS_PER_SEC;
-
-		/* Fill position information - this should normally be retrieved from
-		Subchannel Q with ADR = 1, typically intended for displaying the current
-		audio position during playback. Here we simulate this data by using
-		available sector and track information. All results are in BCD. */
-		cdrom->pos.track = track;
-		cdrom->pos.index = 1;
-		cdrom->pos.mm = rel_msf.m;
-		cdrom->pos.ss = rel_msf.s;
-		cdrom->pos.sect = rel_msf.f;
-		cdrom->pos.amm = sect_msf.m;
-		cdrom->pos.ass = sect_msf.s;
-		cdrom->pos.asect = sect_msf.f;
-	}
+	cdrom_update_subq(cdrom, track);
 
 	/* Increment location */
 	cdrom->loc++;

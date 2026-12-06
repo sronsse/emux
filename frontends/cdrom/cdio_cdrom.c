@@ -99,6 +99,19 @@ int libcdio_get_track_from_sector(struct cdrom_frontend *fe, int sect)
 	return track;
 }
 
+static bool libcdio_get_track_pregap(struct cdrom_frontend *fe, int track,
+	int *sector)
+{
+	struct cdio_data *data = fe->priv_data;
+	lsn_t pregap = cdio_get_track_pregap_lsn(data->cdio, track);
+
+	if (pregap == CDIO_INVALID_LSN)
+		return false;
+
+	*sector = pregap;
+	return true;
+}
+
 int libcdio_get_first_track_num(struct cdrom_frontend *fe)
 {
 	struct cdio_data *data = fe->priv_data;
@@ -315,6 +328,7 @@ CDROM_START(cdio)
 	.get_msf_from_track = libcdio_get_msf_from_track,
 	.get_sector_from_msf = libcdio_get_sect_from_msf,
 	.get_track_from_sector = libcdio_get_track_from_sector,
+	.get_track_pregap = libcdio_get_track_pregap,
 	.get_first_track_num = libcdio_get_first_track_num,
 	.get_last_track_num = libcdio_get_last_track_num,
 	.read_sector = libcdio_read_sector,

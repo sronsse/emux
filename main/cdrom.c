@@ -88,6 +88,14 @@ int cdrom_get_track_from_sector(int sector)
 	return track;
 }
 
+bool cdrom_get_track_pregap(int track, int *sector)
+{
+	if (frontend && frontend->get_track_pregap)
+		return frontend->get_track_pregap(frontend, track, sector);
+
+	return false;
+}
+
 int cdrom_get_first_track_num()
 {
 	if (frontend && frontend->get_first_track_num)

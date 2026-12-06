@@ -53,20 +53,34 @@ void cpu_interrupt(int irq) { assert(irq == 2); irqs++; }
 char *env_get_data_path(void) { return NULL; }
 bool cdrom_init(char *source) { (void)source; return true; }
 void cdrom_deinit(void) { }
+bool cdrom_get_track_pregap(int track, int *sector)
+{
+	if (track != 2)
+		return false;
+	*sector = 1350;
+	return true;
+}
 int cdrom_get_first_track_num(void) { return 1; }
 int cdrom_get_last_track_num(void) { return last_track; }
 int cdrom_get_track_from_sector(int sector) { (void)sector; return 1; }
 bool cdrom_subq_bad_crc(int sector) { return bad_subq && sector == 1; }
-int cdrom_get_sector_from_msf(struct msf *msf) { (void)msf; return 0; }
+int cdrom_get_sector_from_msf(struct msf *msf)
+{
+	return (msf->m * 60 + msf->s) * 75 + msf->f - 150;
+}
 struct msf cdrom_get_msf_from_sector(int sector)
 {
-	return (struct msf){ .s = 2, .f = sector };
+	int absolute = sector + 150;
+
+	return (struct msf){ .m = absolute / (75 * 60),
+		.s = (absolute / 75) % 60, .f = absolute % 75 };
 }
 
 struct msf cdrom_get_msf_from_track(int track)
 {
 	switch (track) {
 	case 1: return (struct msf){ .s = 2 };
+	case 2: return (struct msf){ .s = 22 };
 	case 12: return (struct msf){ .m = 23, .s = 47, .f = 74 };
 	case CDROM_LEAD_OUT_TRACK: return (struct msf){ .m = 63, .s = 19, .f = 6 };
 	default: assert(0); return (struct msf){0};
@@ -305,6 +319,41 @@ static void assert_subq_position(unsigned int sector)
 	ack();
 }
 
+static void test_seek_subq(void)
+{
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x00);
+	writeb(2, 0x02);
+	writeb(2, 0x07);
+	command(0x02);
+	assert(!(readb(REG_RESPONSE) & 1));
+	ack();
+	test_seek(0x16);
+	assert_subq_position(7);
+}
+
+static void test_seek_pregap_subq(void)
+{
+	const uint8_t expected[] = { 2, 0, 0, 0, 0x11, 0, 0x21, 0x64 };
+	unsigned int i;
+
+	last_track = 2;
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x00);
+	writeb(2, 0x21);
+	writeb(2, 0x64);
+	command(0x02);
+	assert(!(readb(REG_RESPONSE) & 1));
+	ack();
+	test_seek(0x16);
+	command(0x11);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	for (i = 0; i < sizeof(expected); i++)
+		assert(readb(REG_RESPONSE) == expected[i]);
+	ack();
+	last_track = 1;
+}
+
 static void test_subq_bad_crc(void)
 {
 	unsigned int sector;
@@ -438,6 +487,8 @@ int main(void)
 	writeb(REG_IRQ_ENABLE, 0x1f);
 	test_sector_fifo();
 	test_xa_and_cdda();
+	test_seek_subq();
+	test_seek_pregap_subq();
 	controller->deinit(&instance);
 	return 0;
 }
