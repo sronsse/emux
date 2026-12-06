@@ -158,6 +158,11 @@ emux_SOURCES += cpu/rp2a03.c
 endif
 if CONFIG_CPU_R3051
 emux_SOURCES += cpu/r3051.c
+check_PROGRAMS += test-psx-gte
+TESTS += test-psx-gte
+test_psx_gte_SOURCES = tests/psx_gte.c cpu/r3051.c \
+	main/cpu.c main/clock.c main/memory.c main/resource.c
+test_psx_gte_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CPU_Z80
 emux_SOURCES += cpu/z80.c

@@ -3391,7 +3391,7 @@ void LWC2(struct r3051 *cpu)
 
 	/* Read data from memory and write it into coprocessor register */
 	l = mem_readl(cpu, a);
-	cpu->cop2.DR[cpu->instruction.i_type.rt] = l;
+	cop2_write_dr(&cpu->cop2, cpu->instruction.i_type.rt, l);
 }
 
 void SWC2(struct r3051 *cpu)
@@ -3406,7 +3406,7 @@ void SWC2(struct r3051 *cpu)
 		r3051_raise_exception(cpu, EXCEPTION_AdEL);
 
 	/* Read data from coprocessor register and write it to memory */
-	l = cpu->cop2.DR[cpu->instruction.i_type.rt];
+	l = cop2_read_dr(&cpu->cop2, cpu->instruction.i_type.rt);
 	mem_writel(cpu, l, a);
 }
 
