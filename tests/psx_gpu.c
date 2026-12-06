@@ -125,6 +125,37 @@ int main(void)
 	assert(read_pixel(51, 14) == 5);
 	assert(read_pixel(54, 14) == 17);
 
+	/* Raw Gouraud-textured packets carry vertex colors, but the GPU
+	 * ignores them and dithering. A zero color must not black out a
+	 * nonzero texel, including the second triangle of a quad.
+	 */
+	gp0(0xe1000200);
+	gp0(0x35000000);
+	gp0(XY(62, 10));
+	gp0(0);
+	gp0(0);
+	gp0(XY(70, 10));
+	gp0(PAGE_15BIT);
+	gp0(0);
+	gp0(XY(62, 18));
+	gp0(0);
+	assert(read_pixel(63, 11) == 1);
+
+	gp0(0x3d000000);
+	gp0(XY(72, 10));
+	gp0(0);
+	gp0(0);
+	gp0(XY(80, 10));
+	gp0(PAGE_15BIT);
+	gp0(0);
+	gp0(XY(72, 18));
+	gp0(0);
+	gp0(0);
+	gp0(XY(80, 18));
+	gp0(0);
+	assert(read_pixel(73, 11) == 1);
+	assert(read_pixel(78, 16) == 1);
+
 	clock_remove_all();
 	memory_region_remove_all();
 	dma_channel_remove_all();

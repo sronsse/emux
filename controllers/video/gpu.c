@@ -576,8 +576,8 @@ static inline void cmd_textured_3p_poly(struct gpu *gpu, bool opaque, bool raw);
 static inline void cmd_textured_4p_poly(struct gpu *gpu, bool opaque, bool raw);
 static inline void cmd_shaded_3p_poly(struct gpu *gpu, bool opaque);
 static inline void cmd_shaded_4p_poly(struct gpu *gpu, bool opaque);
-static inline void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque);
-static inline void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque);
+static inline void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque, bool raw);
+static inline void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque, bool raw);
 static inline void cmd_monochrome_line(struct gpu *gpu, bool opaque);
 static inline void cmd_monochrome_poly_line(struct gpu *gpu, bool opaque);
 static inline void cmd_shaded_line(struct gpu *gpu, bool opaque);
@@ -1874,7 +1874,7 @@ void cmd_shaded_4p_poly(struct gpu *gpu, bool opaque)
 
 /* GP0(34h) - Shaded Textured three-point polygon, opaque, blending
    GP0(36h) - Shaded Textured three-point polygon, semi-transparent, blending */
-void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque)
+void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque, bool raw)
 {
 	union cmd_shaded_textured_poly cmd;
 	struct render_data render_data;
@@ -1892,8 +1892,8 @@ void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque)
 	render_data.opaque = opaque;
 	render_data.semi_transparency = cmd.tex_page.semi_transparency;
 	render_data.textured = true;
-	render_data.raw = false;
-	render_data.dithering = gpu->stat.dither;
+	render_data.raw = raw;
+	render_data.dithering = gpu->stat.dither && !raw;
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -1931,7 +1931,7 @@ void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque)
 
 /* GP0(3Ch) - Shaded Textured four-point polygon, opaque, blending
    GP0(3Eh) - Shaded Textured four-point polygon, semi-transparent, blending */
-void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque)
+void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque, bool raw)
 {
 	union cmd_shaded_textured_poly cmd;
 	struct render_data render_data;
@@ -1949,8 +1949,8 @@ void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque)
 	render_data.opaque = opaque;
 	render_data.semi_transparency = cmd.tex_page.semi_transparency;
 	render_data.textured = true;
-	render_data.raw = false;
-	render_data.dithering = gpu->stat.dither;
+	render_data.raw = raw;
+	render_data.dithering = gpu->stat.dither && !raw;
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -3398,12 +3398,16 @@ void gpu_process_fifo(struct gpu *gpu)
 		cmd_shaded_3p_poly(gpu, false);
 		break;
 	case 0x34:
+		cmd_shaded_textured_3p_poly(gpu, true, false);
+		break;
 	case 0x35:
-		cmd_shaded_textured_3p_poly(gpu, true);
+		cmd_shaded_textured_3p_poly(gpu, true, true);
 		break;
 	case 0x36:
+		cmd_shaded_textured_3p_poly(gpu, false, false);
+		break;
 	case 0x37:
-		cmd_shaded_textured_3p_poly(gpu, false);
+		cmd_shaded_textured_3p_poly(gpu, false, true);
 		break;
 	case 0x38:
 	case 0x39:
@@ -3414,12 +3418,16 @@ void gpu_process_fifo(struct gpu *gpu)
 		cmd_shaded_4p_poly(gpu, false);
 		break;
 	case 0x3C:
+		cmd_shaded_textured_4p_poly(gpu, true, false);
+		break;
 	case 0x3D:
-		cmd_shaded_textured_4p_poly(gpu, true);
+		cmd_shaded_textured_4p_poly(gpu, true, true);
 		break;
 	case 0x3E:
+		cmd_shaded_textured_4p_poly(gpu, false, false);
+		break;
 	case 0x3F:
-		cmd_shaded_textured_4p_poly(gpu, false);
+		cmd_shaded_textured_4p_poly(gpu, false, true);
 		break;
 	case 0x40:
 	case 0x41:
