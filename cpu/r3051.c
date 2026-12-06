@@ -626,8 +626,7 @@ void r3051_int_ctrl_writew(struct r3051 *cpu, uint16_t w, uint32_t a)
 	}
 
 	/* Update interrupt pending flag in cop0 cause register */
-	if (cpu->cop0.cause.IP)
-		cpu->cop0.cause.IP = ((cpu->i_stat & cpu->i_mask) != 0);
+	cpu->cop0.cause.IP = (cpu->i_stat & cpu->i_mask) != 0;
 }
 
 void r3051_int_ctrl_writel(struct r3051 *cpu, uint32_t l, uint32_t a)
@@ -644,8 +643,7 @@ void r3051_int_ctrl_writel(struct r3051 *cpu, uint32_t l, uint32_t a)
 	}
 
 	/* Update interrupt pending flag in cop0 cause register */
-	if (cpu->cop0.cause.IP)
-		cpu->cop0.cause.IP = ((cpu->i_stat & cpu->i_mask) != 0);
+	cpu->cop0.cause.IP = (cpu->i_stat & cpu->i_mask) != 0;
 }
 
 #define DEFINE_MEM_READ(ext, type) \
@@ -3478,12 +3476,10 @@ void r3051_fetch(struct r3051 *cpu)
 
 void r3051_handle_interrupts(struct r3051 *cpu)
 {
-	/* Return if no interrupt is pending */
-	if (cpu->cop0.cause.IP == 0)
-		return;
-
-	/* Return if interrupts are globally disabled */
-	if (!cpu->cop0.stat.IEc || !cpu->cop0.stat.Intr)
+	/* An interrupt must be both pending and unmasked in COP0. */
+	if (!cpu->cop0.stat.IEc ||
+		(!(cpu->cop0.cause.IP & cpu->cop0.stat.Intr) &&
+		 !(cpu->cop0.cause.Sw & cpu->cop0.stat.Sw)))
 		return;
 
 	/* Raise exception */

@@ -269,7 +269,7 @@ static void cmd_set_filter(struct psx_cdrom *cdrom);
 static void cmd_set_mode(struct psx_cdrom *cdrom);
 static void cmd_get_locp(struct psx_cdrom *cdrom);
 static void cmd_get_tn(struct psx_cdrom *cdrom);
-static void cmd_seekl(struct psx_cdrom *cdrom);
+static void cmd_seek(struct psx_cdrom *cdrom);
 static void cmd_test(struct psx_cdrom *cdrom);
 static void cmd_get_id(struct psx_cdrom *cdrom);
 static void cmd_reads(struct psx_cdrom *cdrom);
@@ -572,8 +572,11 @@ void cmd_get_tn(struct psx_cdrom *cdrom)
 	cdrom->cmd.complete = true;
 }
 
-/* 15h: SeekL -> INT3(stat), INT2(stat) */
-void cmd_seekl(struct psx_cdrom *cdrom)
+/* 15h: SeekL, 16h: SeekP -> INT3(stat), INT2(stat).
+ * The image backend is already positioned logically by Setloc. Both
+ * commands model the seek handshake; no sector header check is done.
+ */
+void cmd_seek(struct psx_cdrom *cdrom)
 {
 	/* Handle absence of disc */
 	if (cdrom->drive_status == DRIVE_NO_DISC) {
@@ -582,11 +585,9 @@ void cmd_seekl(struct psx_cdrom *cdrom)
 		return;
 	}
 
-	/* Flag seek state */
-	cdrom->stat.state_bits = STATE_SEEK;
-
 	/* Handle first response */
 	if (cdrom->cmd.step == 1) {
+		cdrom->stat.state_bits = STATE_SEEK;
 		/* Send status */
 		cmd_handle_status(cdrom, ERR_NO_ERROR);
 
@@ -594,7 +595,8 @@ void cmd_seekl(struct psx_cdrom *cdrom)
 		return;
 	}
 
-	/* Handle second response (sending status) */
+	/* Seek has finished when the completion response is sent. */
+	cdrom->stat.state_bits = STATE_NORMAL;
 	resp_fifo_enqueue(cdrom, cdrom->stat.raw);
 	cdrom->cmd.resp = INT2;
 
@@ -925,8 +927,12 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 		/* Adapt data */
 		request.raw = b;
 
-		/* Add SRAM contents to data FIFO if requested */
-		if (request.want_data) {
+		/* BFRD accepts the sector for this interrupt. If software only
+		 * read part of the previous sector, discard its unread tail.
+		 * Reasserting BFRD without a new sector leaves the FIFO alone.
+		 */
+		if (request.want_data && cdrom->sram.size) {
+			data_fifo_reset(cdrom);
 			for (i = 0; i < cdrom->sram.size; i++)
 				data_fifo_enqueue(cdrom, cdrom->sram.data[i]);
 			cdrom->sram.size = 0;
@@ -1210,7 +1216,8 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 			cmd_get_tn(cdrom);
 			break;
 		case 0x15:
-			cmd_seekl(cdrom);
+		case 0x16:
+			cmd_seek(cdrom);
 			break;
 		case 0x19:
 			cmd_test(cdrom);
@@ -1227,6 +1234,8 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 		default:
 			LOG_W("Unknown CD-ROM command (%02x)!\n",
 				cdrom->cmd.code);
+			cmd_handle_status(cdrom, ERR_INVALID_CMD);
+			cdrom->cmd.complete = true;
 			break;
 		}
 
@@ -1352,14 +1361,12 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	/* Increment location */
 	cdrom->loc++;
 
-	/* Adapt size */
+	/* Keep the sector associated with the pending DataReady interrupt
+	 * separate from the host-visible FIFO, which may still be in use.
+	 */
 	size -= off;
-	if (cdrom->sram.size + size > SRAM_SIZE)
-		size = SRAM_SIZE - cdrom->sram.size;
-
-	/* Copy sector (or garbage) to SRAM */
-	memcpy(&cdrom->sram.data[cdrom->sram.size], &sector[off], size);
-	cdrom->sram.size += size;
+	memcpy(cdrom->sram.data, &sector[off], size);
+	cdrom->sram.size = size;
 
 	/* Enqueue status */
 	resp_fifo_enqueue(cdrom, cdrom->stat.raw);

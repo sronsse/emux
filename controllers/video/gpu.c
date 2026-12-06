@@ -3880,21 +3880,30 @@ void gpu_tick(struct gpu *gpu)
 
 		/* Draw pixel if within screen bounds */
 		if ((x >= 0) && (x < size_x) && (y >= 0) && (y < size_y)) {
-			/* Compute source X/Y coordinates */
-			src_x = x + gpu->display_area_src_x * 0;
-			src_y = y + gpu->display_area_src_y * 0;
+			src_y = (y + gpu->display_area_src_y) % FB_H;
+			offset = src_y * FB_W * sizeof(uint16_t);
 
-			/* Get pixel offset within frame buffer */
-			offset = (src_x + (src_y * FB_W)) * sizeof(uint16_t);
-
-			/* Get frame buffer data */
-			data = gpu->vram[offset] << 8;
-			data |= gpu->vram[offset + 1];
-
-			/* Extract color components */
-			c.r = bitops_getw(&data, 0, 5) << 3;
-			c.g = bitops_getw(&data, 5, 5) << 3;
-			c.b = bitops_getw(&data, 10, 5) << 3;
+			if (gpu->stat.color_depth) {
+				/* The display origin is in VRAM words even in
+				 * 24-bit mode. VRAM stores each word high byte
+				 * first, but RGB888 scans low byte first.
+				 */
+				src_x = gpu->display_area_src_x * 2 + x * 3;
+				c.r = gpu->vram[offset + ((src_x %
+					(FB_W * 2)) ^ 1)];
+				c.g = gpu->vram[offset + (((src_x + 1) %
+					(FB_W * 2)) ^ 1)];
+				c.b = gpu->vram[offset + (((src_x + 2) %
+					(FB_W * 2)) ^ 1)];
+			} else {
+				src_x = (x + gpu->display_area_src_x) % FB_W;
+				offset += src_x * sizeof(uint16_t);
+				data = gpu->vram[offset] << 8;
+				data |= gpu->vram[offset + 1];
+				c.r = bitops_getw(&data, 0, 5) << 3;
+				c.g = bitops_getw(&data, 5, 5) << 3;
+				c.b = bitops_getw(&data, 10, 5) << 3;
+			}
 
 			/* Draw pixel on screen */
 			video_set_pixel(x, y, c);

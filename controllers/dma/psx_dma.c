@@ -168,7 +168,16 @@ static void psx_dma_mode_1(struct psx_dma *psx_dma, int ch);
 static void psx_dma_mode_2(struct psx_dma *psx_dma, int ch);
 static void psx_dma_ch6_quirk(struct psx_dma *psx_dma);
 
+static uint8_t psx_dma_readb(struct psx_dma *psx_dma, address_t a);
+static uint16_t psx_dma_readw(struct psx_dma *psx_dma, address_t a);
+static void psx_dma_writeb(struct psx_dma *psx_dma, uint8_t b, address_t a);
+static void psx_dma_writew(struct psx_dma *psx_dma, uint16_t w, address_t a);
+
 static struct mops psx_dma_mops = {
+	.readb = (readb_t)psx_dma_readb,
+	.readw = (readw_t)psx_dma_readw,
+	.writeb = (writeb_t)psx_dma_writeb,
+	.writew = (writew_t)psx_dma_writew,
 	.readl = (readl_t)psx_dma_readl,
 	.writel = (writel_t)psx_dma_writel
 };
@@ -181,22 +190,68 @@ uint32_t psx_dma_readl(struct psx_dma *psx_dma, address_t a)
 	index = a / sizeof(uint32_t);
 
 	/* Return requested register */
-	return psx_dma->registers.raw[index];
+	return index < NUM_REGISTERS ? psx_dma->registers.raw[index] : 0;
+}
+
+uint8_t psx_dma_readb(struct psx_dma *psx_dma, address_t a)
+{
+	return psx_dma_readl(psx_dma, a & ~3u) >> ((a & 3) * 8);
+}
+
+uint16_t psx_dma_readw(struct psx_dma *psx_dma, address_t a)
+{
+	return psx_dma_readl(psx_dma, a & ~3u) >> ((a & 2) * 8);
+}
+
+static void psx_dma_write_lanes(struct psx_dma *psx_dma, uint32_t value,
+	uint32_t mask, address_t a)
+{
+	uint32_t prev = psx_dma_readl(psx_dma, a & ~3u);
+
+	/* Untouched DICR flag bits must not become acknowledgements when
+	 * merging a byte or halfword write into the 32-bit register.
+	 */
+	if (a / sizeof(uint32_t) == DICR)
+		prev &= ~0x7f000000u;
+	psx_dma_writel(psx_dma, (prev & ~mask) | value, a & ~3u);
+}
+
+void psx_dma_writeb(struct psx_dma *psx_dma, uint8_t b, address_t a)
+{
+	unsigned int shift = (a & 3) * 8;
+
+	psx_dma_write_lanes(psx_dma, (uint32_t)b << shift, 0xffu << shift, a);
+}
+
+void psx_dma_writew(struct psx_dma *psx_dma, uint16_t w, address_t a)
+{
+	unsigned int shift = (a & 2) * 8;
+
+	psx_dma_write_lanes(psx_dma, (uint32_t)w << shift, 0xffffu << shift, a);
+}
+
+static void psx_dma_update_irq(struct psx_dma *psx_dma, bool previous)
+{
+	struct dicr *dicr = &psx_dma->registers.dicr;
+
+	dicr->irq_master_flag = dicr->force_irq ||
+		(dicr->irq_master_enable && dicr->irq_flags);
+	if (!previous && dicr->irq_master_flag)
+		cpu_interrupt(psx_dma->irq);
 }
 
 void psx_dma_writel(struct psx_dma *psx_dma, uint32_t l, address_t a)
 {
 	struct chcr *chcr;
-	struct dicr *dicr;
 	int index;
-	bool f;
+	uint32_t prev;
 
 	/* Get register index from raw address */
 	index = a / sizeof(uint32_t);
-
-	/* Write requested register */
+	if (index >= NUM_REGISTERS)
+		return;
+	prev = psx_dma->registers.raw[index];
 	psx_dma->registers.raw[index] = l;
-
 	/* Handle write */
 	switch (index) {
 	case CHCR(0):
@@ -212,16 +267,12 @@ void psx_dma_writel(struct psx_dma *psx_dma, uint32_t l, address_t a)
 			psx_dma_start_transfer(psx_dma, CHCR_CHANNEL(index));
 		break;
 	case DICR:
-		/* Acknowledge interrupts if any */
-		dicr = (struct dicr *)&l;
-		psx_dma->registers.dicr.irq_flags &= ~dicr->irq_flags;
-
-		/* Update master flag */
-		dicr = &psx_dma->registers.dicr;
-		f = ((dicr->irq_enable & dicr->irq_flags) != 0);
-		f &= dicr->irq_master_enable;
-		f |= dicr->force_irq;
-		dicr->irq_master_flag = f;
+		/* Preserve pending completion flags until individually
+		 * acknowledged. The master flag is read-only.
+		 */
+		psx_dma->registers.raw[DICR] = (l & 0x00ff803f) |
+			(prev & ~l & 0x7f000000);
+		psx_dma_update_irq(psx_dma, (prev >> 31) != 0);
 		break;
 	}
 }
@@ -254,29 +305,13 @@ void psx_dma_end_transfer(struct psx_dma *psx_dma, int ch)
 	struct chcr *chcr;
 	struct dicr *dicr;
 
-	/* Indicate transfer completion */
 	chcr = (struct chcr *)&psx_dma->registers.raw[CHCR(ch)];
 	chcr->start_busy = 0;
 
-	/* Get DICR register pointer */
 	dicr = &psx_dma->registers.dicr;
-
-	/* Set channel interrupt status bit if enabled */
 	if (dicr->irq_enable & (1 << ch))
-		dicr->irq_flags |= (1 << ch);
-
-	/* Return if IRQ master flag is already set */
-	if (dicr->irq_master_flag)
-		return;
-
-	/* Set IRQ master flag */
-	dicr->irq_master_flag = ((dicr->irq_enable & dicr->irq_flags) != 0);
-	dicr->irq_master_flag &= dicr->irq_master_enable;
-	dicr->irq_master_flag |= dicr->force_irq;
-
-	/* Interrupt CPU if needed */
-	if (dicr->irq_master_flag)
-		cpu_interrupt(psx_dma->irq);
+		dicr->irq_flags |= 1 << ch;
+	psx_dma_update_irq(psx_dma, dicr->irq_master_flag);
 }
 
 void psx_dma_ch6_quirk(struct psx_dma *psx_dma)

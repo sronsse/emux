@@ -1,4 +1,6 @@
 bin_PROGRAMS = emux
+check_PROGRAMS =
+TESTS =
 emux_CFLAGS = -I$(srcdir)/include -Wall -Wextra -Werror \
 	$(ROXML_CFLAGS) \
 	$(CACA_CFLAGS) \
@@ -170,12 +172,20 @@ emux_SOURCES += controllers/audio/spu.c
 endif
 if CONFIG_CONTROLLER_CDROM_PSX
 emux_SOURCES += controllers/cdrom/psx_cdrom.c
+check_PROGRAMS += test-psx-cdrom
+TESTS += test-psx-cdrom
+test_psx_cdrom_SOURCES = tests/psx_cdrom.c controllers/cdrom/psx_cdrom.c main/resource.c
+test_psx_cdrom_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_DMA_NES
 emux_SOURCES += controllers/dma/nes_sprite.c
 endif
 if CONFIG_CONTROLLER_DMA_PSX
 emux_SOURCES += controllers/dma/psx_dma.c
+check_PROGRAMS += test-psx-dma
+TESTS += test-psx-dma
+test_psx_dma_SOURCES = tests/psx_dma.c controllers/dma/psx_dma.c main/resource.c
+test_psx_dma_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_INPUT_GB
 emux_SOURCES += controllers/input/gb_joypad.c
@@ -219,6 +229,10 @@ emux_SOURCES += controllers/mapper/sega_mapper.c
 endif
 if CONFIG_CONTROLLER_MEDIA_MDEC
 emux_SOURCES += controllers/media/mdec.c
+check_PROGRAMS += test-mdec
+TESTS += test-mdec
+test_mdec_SOURCES = tests/mdec.c controllers/media/mdec.c main/resource.c
+test_mdec_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_MAPPER_SMS
 emux_SOURCES += controllers/mapper/sms_mapper.c
