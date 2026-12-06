@@ -237,6 +237,7 @@ struct psx_cdrom {
 	enum drive_status drive_status;
 	uint8_t region_byte;
 	uint32_t loc;
+	int data_header_lsn;
 	bool reading;
 	struct cmd cmd;
 	struct fifo resp_fifo;
@@ -532,6 +533,15 @@ static void cmd_play(struct psx_cdrom *cdrom)
 	cdrom->cmd.complete = true;
 }
 
+static void start_data_read(struct psx_cdrom *cdrom)
+{
+	/* This controller completes seeking logically before reporting READ.
+	 * The target header is available then, even before the first data IRQ.
+	 */
+	cdrom->data_header_lsn = cdrom->loc;
+	cdrom->stat.state_bits = STATE_READ;
+}
+
 /* 06h: ReadN -> INT3(stat), INT1(stat), datablock */
 void cmd_readn(struct psx_cdrom *cdrom)
 {
@@ -542,8 +552,7 @@ void cmd_readn(struct psx_cdrom *cdrom)
 		return;
 	}
 
-	/* Flag read state */
-	cdrom->stat.state_bits = STATE_READ;
+	start_data_read(cdrom);
 
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -602,6 +611,7 @@ void cmd_init(struct psx_cdrom *cdrom)
 		- Standby
 		- Abort all commands */
 		cdrom->mode.raw = 0;
+		cdrom->data_header_lsn = -1;
 		xa_reset(cdrom);
 		cdrom->stat.spindle_motor = 1;
 		cdrom->stat.state_bits = STATE_NORMAL;
@@ -712,6 +722,34 @@ void cmd_set_mode(struct psx_cdrom *cdrom)
 	cdrom->cmd.complete = true;
 }
 
+/* 10h: GetLocL -> INT3(header[4], subheader[4]) */
+static void cmd_get_locl(struct psx_cdrom *cdrom)
+{
+	static const uint8_t sync[] = {0, 255, 255, 255, 255, 255,
+		255, 255, 255, 255, 255, 0};
+	uint8_t sector[CDROM_CD_DA_SECTOR_SIZE];
+	int i;
+
+	cdrom->cmd.complete = true;
+	if (cdrom->data_header_lsn < 0 || cdrom->drive_status == DRIVE_NO_DISC ||
+		cdrom->stat.state_bits == STATE_SEEK ||
+		cdrom->stat.state_bits == STATE_PLAY ||
+		!cdrom_read_sector(sector, cdrom->data_header_lsn,
+			CDROM_READ_MODE_AUDIO) ||
+		memcmp(sector, sync, sizeof(sync)) ||
+		(sector[15] != 1 && sector[15] != 2)) {
+		cmd_handle_status(cdrom, ERR_CANNOT_RESPOND);
+		return;
+	}
+
+	/* Read the actual on-disc bytes on demand. The ordinary data read may
+	 * have used a cooked sector that does not include the header.
+	 */
+	for (i = 12; i < 20; i++)
+		resp_fifo_enqueue(cdrom, sector[i]);
+	cdrom->cmd.resp = INT3;
+}
+
 /* 11h: GetLocP -> INT3(track, index, mm, ss, sect, amm, ass, asect) */
 void cmd_get_locp(struct psx_cdrom *cdrom)
 {
@@ -758,6 +796,41 @@ void cmd_get_tn(struct psx_cdrom *cdrom)
 	cdrom->cmd.complete = true;
 }
 
+/* 14h: GetTD -> INT3(stat, mm, ss), or INT5 on an invalid track. */
+static void cmd_get_td(struct psx_cdrom *cdrom)
+{
+	uint8_t param;
+	int track;
+	struct msf msf;
+
+	cdrom->cmd.complete = true;
+	if (!param_fifo_dequeue(cdrom, &param)) {
+		cmd_handle_status(cdrom, ERR_WRONG_NUM_PARAMS);
+		return;
+	}
+
+	if (cdrom->drive_status == DRIVE_NO_DISC) {
+		cmd_handle_status(cdrom, ERR_CANNOT_RESPOND);
+		return;
+	}
+
+	track = FROM_BCD(param);
+	if ((param & 0x0f) > 9 || (param >> 4) > 9 ||
+		(track && (track < cdrom_get_first_track_num() ||
+			track > cdrom_get_last_track_num()))) {
+		cmd_handle_status(cdrom, ERR_INVALID_PARAM);
+		return;
+	}
+
+	/* Track zero queries the lead-out. Index 1 start times are on the
+	 * absolute disc timeline and the hardware truncates the frame byte.
+	 */
+	msf = cdrom_get_msf_from_track(track ? track : CDROM_LEAD_OUT_TRACK);
+	cmd_handle_status(cdrom, ERR_NO_ERROR);
+	resp_fifo_enqueue(cdrom, TO_BCD(msf.m));
+	resp_fifo_enqueue(cdrom, TO_BCD(msf.s));
+}
+
 /* 15h: SeekL, 16h: SeekP -> INT3(stat), INT2(stat).
  * The image backend is already positioned logically by Setloc. Both
  * commands model the seek handshake; no sector header check is done.
@@ -773,6 +846,7 @@ void cmd_seek(struct psx_cdrom *cdrom)
 
 	/* Handle first response */
 	if (cdrom->cmd.step == 1) {
+		cdrom->data_header_lsn = -1;
 		cdrom->stat.state_bits = STATE_SEEK;
 		/* Send status */
 		cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -969,8 +1043,7 @@ void cmd_reads(struct psx_cdrom *cdrom)
 		return;
 	}
 
-	/* Flag read state */
-	cdrom->stat.state_bits = STATE_READ;
+	start_data_read(cdrom);
 
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -1416,11 +1489,17 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 		case 0x0E:
 			cmd_set_mode(cdrom);
 			break;
+		case 0x10:
+			cmd_get_locl(cdrom);
+			break;
 		case 0x11:
 			cmd_get_locp(cdrom);
 			break;
 		case 0x13:
 			cmd_get_tn(cdrom);
+			break;
+		case 0x14:
+			cmd_get_td(cdrom);
 			break;
 		case 0x15:
 		case 0x16:
@@ -1542,7 +1621,9 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 		}
 		LOG_W("CD-ROM read error!\n");
 		memset(sector, 0, sizeof(sector));
-	}
+		cdrom->data_header_lsn = -1;
+	} else if (!playing)
+		cdrom->data_header_lsn = cdrom->loc;
 
 	xa_sector = raw && cdrom->audio && cdrom->mode.xa_adpcm &&
 		sector[15] == 2 && (sector[18] & 0x64) == 0x64 &&
@@ -1731,6 +1812,7 @@ void psx_cdrom_reset(struct controller_instance *instance)
 	cdrom->stat.shell_open = 1;
 	cdrom->stat.spindle_motor = 1;
 	cdrom->mode.raw = 0;
+	cdrom->data_header_lsn = -1;
 	cdrom->reading = false;
 
 	/* Reset FIFOs */

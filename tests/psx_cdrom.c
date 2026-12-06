@@ -23,6 +23,8 @@ static struct clock *data_clock;
 static unsigned int irqs;
 static int audio_fixture;
 static bool bad_subq;
+static bool locl_fixture;
+static int last_track = 1;
 static struct psx_cd_audio audio;
 
 struct list_link *controllers;
@@ -52,7 +54,7 @@ char *env_get_data_path(void) { return NULL; }
 bool cdrom_init(char *source) { (void)source; return true; }
 void cdrom_deinit(void) { }
 int cdrom_get_first_track_num(void) { return 1; }
-int cdrom_get_last_track_num(void) { return 1; }
+int cdrom_get_last_track_num(void) { return last_track; }
 int cdrom_get_track_from_sector(int sector) { (void)sector; return 1; }
 bool cdrom_subq_bad_crc(int sector) { return bad_subq && sector == 1; }
 int cdrom_get_sector_from_msf(struct msf *msf) { (void)msf; return 0; }
@@ -63,12 +65,27 @@ struct msf cdrom_get_msf_from_sector(int sector)
 
 struct msf cdrom_get_msf_from_track(int track)
 {
-	(void)track;
-	return (struct msf){0};
+	switch (track) {
+	case 1: return (struct msf){ .s = 2 };
+	case 12: return (struct msf){ .m = 23, .s = 47, .f = 74 };
+	case CDROM_LEAD_OUT_TRACK: return (struct msf){ .m = 63, .s = 19, .f = 6 };
+	default: assert(0); return (struct msf){0};
+	}
 }
 
 bool cdrom_read_sector(void *dst, int sector, enum cdrom_read_mode mode)
 {
+	if (locl_fixture && mode == CDROM_READ_MODE_AUDIO) {
+		static const uint8_t sync[] = {0, 255, 255, 255, 255, 255,
+			255, 255, 255, 255, 255, 0};
+		const uint8_t header[] = {0, 2, sector, 2, 7, 3, 0x48, 0x11};
+
+		memset(dst, 0, CDROM_CD_DA_SECTOR_SIZE);
+		memcpy(dst, sync, sizeof(sync));
+		memcpy((uint8_t *)dst + 12, header, sizeof(header));
+		return true;
+	}
+
 	if (audio_fixture) {
 		uint8_t *p = dst;
 		unsigned int g;
@@ -131,6 +148,63 @@ static void ack(void)
 	writeb(REG_IRQ_FLAGS, 7);
 }
 
+static void get_td_parameter(uint8_t track)
+{
+	writeb(REG_INDEX, 0);
+	writeb(2, track);
+	command(0x14);
+}
+
+static void test_get_td(void)
+{
+	unsigned int before = irqs;
+
+	last_track = 12;
+	get_td_parameter(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(!(readb(REG_RESPONSE) & 1));
+	assert(readb(REG_RESPONSE) == 0x00);
+	assert(readb(REG_RESPONSE) == 0x02);
+	assert(!(readb(REG_INDEX) & 0x20));
+	ack();
+
+	get_td_parameter(0x12);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(!(readb(REG_RESPONSE) & 1));
+	assert(readb(REG_RESPONSE) == 0x23);
+	assert(readb(REG_RESPONSE) == 0x47);
+	assert(!(readb(REG_INDEX) & 0x20));
+	ack();
+
+	get_td_parameter(0x00);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(!(readb(REG_RESPONSE) & 1));
+	assert(readb(REG_RESPONSE) == 0x63);
+	assert(readb(REG_RESPONSE) == 0x19);
+	ack();
+
+	get_td_parameter(0x13);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(readb(REG_RESPONSE) & 1);
+	assert(readb(REG_RESPONSE) == 0x10);
+	ack();
+
+	get_td_parameter(0x0a);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(readb(REG_RESPONSE) & 1);
+	assert(readb(REG_RESPONSE) == 0x10);
+	ack();
+
+	command(0x14);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(readb(REG_RESPONSE) & 1);
+	assert(readb(REG_RESPONSE) == 0x20);
+	ack();
+
+	assert(irqs == before + 6);
+	last_track = 1;
+}
+
 static void test_seek(uint8_t cmd)
 {
 	unsigned int before = irqs;
@@ -173,6 +247,50 @@ static void test_sector_fifo(void)
 	writeb(REG_REQUEST, 0x80);
 	assert(readb(REG_DATA) == 0x81); /* Old unread tail must be gone. */
 	assert(readb(REG_DATA) == 0x41);
+}
+
+static void test_get_locl(void)
+{
+	unsigned int sector, i;
+
+	command(0x10);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(readb(REG_RESPONSE) & 1);
+	assert(readb(REG_RESPONSE) == 0x80);
+	ack();
+
+	locl_fixture = true;
+	command(0x1b);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(readb(REG_RESPONSE) & 0x20);
+	ack();
+
+	/* GetlocL is valid as soon as ReadS reports READ, before any INT1. */
+	command(0x10);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(readb(REG_RESPONSE) == 0);
+	assert(readb(REG_RESPONSE) == 2);
+	assert(readb(REG_RESPONSE) == 0);
+	assert(readb(REG_RESPONSE) == 2);
+	ack();
+
+	current_clock = data_clock;
+	data_clock->tick(data_clock->data);
+	for (sector = 0; sector < 2; sector++) {
+		const uint8_t expected[] = {0, 2, sector, 2, 7, 3, 0x48, 0x11};
+
+		current_clock = data_clock;
+		data_clock->tick(data_clock->data);
+		assert((readb(REG_IRQ_FLAGS) & 7) == 1);
+		ack();
+		command(0x10);
+		assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+		for (i = 0; i < sizeof(expected); i++)
+			assert(readb(REG_RESPONSE) == expected[i]);
+		assert(!(readb(REG_INDEX) & 0x20));
+		ack();
+	}
+	locl_fixture = false;
 }
 
 static void assert_subq_position(unsigned int sector)
@@ -290,6 +408,7 @@ int main(void)
 	current_clock = cmd_clock;
 	writeb(REG_INDEX, 1);
 	writeb(REG_IRQ_ENABLE, 0x1f);
+	test_get_td();
 	test_seek(0x15);
 	test_seek(0x16);
 
@@ -301,6 +420,17 @@ int main(void)
 	command(0x01);
 	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
 	(void)readb(REG_RESPONSE);
+	ack();
+	test_get_locl();
+	controller->reset(&instance);
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
+	/* Reset the logical location before the independent SubQ regression. */
+	writeb(REG_INDEX, 0);
+	writeb(2, 0);
+	writeb(2, 2);
+	writeb(2, 0);
+	command(0x02);
 	ack();
 	test_subq_bad_crc();
 	controller->reset(&instance);

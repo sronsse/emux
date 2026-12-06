@@ -18,6 +18,7 @@
 		list_remove(&cdrom_frontends, &_cdrom_frontend); \
 	}
 
+#define CDROM_LEAD_OUT_TRACK	0xAA
 #define CDROM_CD_DA_SECTOR_SIZE	2352
 #define CDROM_M1F1_SECTOR_SIZE	2048
 #define CDROM_M1F2_SECTOR_SIZE	2336
