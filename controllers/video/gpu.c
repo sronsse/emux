@@ -70,7 +70,8 @@ struct line {
 	struct color c2;
 	float u1;
 	float u2;
-	float v;
+	float v1;
+	float v2;
 	struct render_data *render_data;
 };
 
@@ -876,7 +877,7 @@ void draw_line(struct gpu *gpu, struct line *line)
 	uint16_t packed;
 	uint8_t *dest;
 	int dr, dg, db;
-	float du;
+	float du, dv;
 
 	/* The hardware's coordinate and offset ranges fit in int16_t.
 	 * Reject invisible rows and compute the horizontal clip once.
@@ -904,6 +905,7 @@ void draw_line(struct gpu *gpu, struct line *line)
 	dg = line->c2.g - line->c1.g;
 	db = line->c2.b - line->c1.b;
 	du = line->u2 - line->u1;
+	dv = line->v2 - line->v1;
 	width = line->x2 - line->x1;
 
 	/* Flat opaque spans need neither interpolation nor destination reads. */
@@ -924,7 +926,6 @@ void draw_line(struct gpu *gpu, struct line *line)
 	}
 
 	pixel.render_data = line->render_data;
-	pixel.v = line->v;
 	for (x = start; x <= right; x++) {
 		f = (x - line->x1) / width;
 		f = (f > 0.0f) ? f : 0.0f;
@@ -933,6 +934,7 @@ void draw_line(struct gpu *gpu, struct line *line)
 		pixel.c.g = line->c1.g + f * dg;
 		pixel.c.b = line->c1.b + f * db;
 		pixel.u = line->u1 + f * du;
+		pixel.v = line->v1 + f * dv;
 
 		draw_pixel_at(gpu, &pixel, x + gpu->drawing_offset_x, y);
 	}
@@ -1016,8 +1018,9 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		l.c1.g = triangle->c1.g + f * (triangle->c2.g - triangle->c1.g);
 		l.c1.b = triangle->c1.b + f * (triangle->c2.b - triangle->c1.b);
 
-		/* Compute first vertex texture U coordinate */
+		/* Compute first vertex texture coordinates */
 		l.u1 = triangle->u1 + f * (triangle->u2 - triangle->u1);
+		l.v1 = triangle->v1 + f * (triangle->v2 - triangle->v1);
 
 		/* Compute second line vertex interpolation factor */
 		t1 = triangle->x1 - x2;
@@ -1031,14 +1034,9 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		l.c2.g = triangle->c1.g + f * (triangle->c3.g - triangle->c1.g);
 		l.c2.b = triangle->c1.b + f * (triangle->c3.b - triangle->c1.b);
 
-		/* Compute second vertex texture U coordinate */
+		/* Compute second vertex texture coordinates */
 		l.u2 = triangle->u1 + f * (triangle->u3 - triangle->u1);
-
-		/* Compute line texture V coordinate */
-		f = y - triangle->y1;
-		if (triangle->y1 != triangle->y2)
-			f /= triangle->y2 - triangle->y1;
-		l.v = triangle->v1 + f * (triangle->v2 - triangle->v1);
+		l.v2 = triangle->v1 + f * (triangle->v3 - triangle->v1);
 
 		/* Update X coordinates */
 		x1 += x1_inc;
@@ -1128,8 +1126,9 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		l.c1.g = triangle->c3.g + f * (triangle->c1.g - triangle->c3.g);
 		l.c1.b = triangle->c3.b + f * (triangle->c1.b - triangle->c3.b);
 
-		/* Compute second vertex texture U coordinate */
+		/* Compute second vertex texture coordinates */
 		l.u1 = triangle->u3 + f * (triangle->u1 - triangle->u3);
+		l.v1 = triangle->v3 + f * (triangle->v1 - triangle->v3);
 
 		/* Compute second line interpolation factor */
 		t1 = triangle->x3 - x2;
@@ -1143,14 +1142,9 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		l.c2.g = triangle->c3.g + f * (triangle->c2.g - triangle->c3.g);
 		l.c2.b = triangle->c3.b + f * (triangle->c2.b - triangle->c3.b);
 
-		/* Compute second vertex texture U coordinate */
+		/* Compute second vertex texture coordinates */
 		l.u2 = triangle->u3 + f * (triangle->u2 - triangle->u3);
-
-		/* Compute line texture V coordinate */
-		f = y - triangle->y1;
-		if (triangle->y1 != triangle->y3)
-			f /= triangle->y3 - triangle->y1;
-		l.v = triangle->v1 + f * (triangle->v3 - triangle->v1);
+		l.v2 = triangle->v3 + f * (triangle->v2 - triangle->v3);
 
 		/* Update X coordinates */
 		x1 -= x1_inc;
@@ -1251,7 +1245,7 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	c.g = triangle->c1.g + f * (triangle->c3.g - triangle->c1.g);
 	c.b = triangle->c1.b + f * (triangle->c3.b - triangle->c1.b);
 	u = triangle->u1 + f * (triangle->u3 - triangle->u1);
-	v = triangle->v2;
+	v = triangle->v1 + f * (triangle->v3 - triangle->v1);
 
 	/* Copy render data */
 	flat.render_data = triangle->render_data;
@@ -1538,7 +1532,7 @@ void cmd_monochrome_3p_poly(struct gpu *gpu, bool opaque)
 {
 	union cmd_monochrome_poly cmd;
 	struct render_data render_data;
-	struct triangle triangle;
+	struct triangle triangle = {0};
 	struct color c;
 
 	/* For polygon and line rendering commands, the receive DMA block
@@ -1583,7 +1577,7 @@ void cmd_monochrome_4p_poly(struct gpu *gpu, bool opaque)
 {
 	union cmd_monochrome_poly cmd;
 	struct render_data render_data;
-	struct triangle triangle;
+	struct triangle triangle = {0};
 	struct color c;
 
 	/* For polygon and line rendering commands, the receive DMA block
@@ -1776,7 +1770,7 @@ void cmd_shaded_3p_poly(struct gpu *gpu, bool opaque)
 {
 	union cmd_shaded_poly cmd;
 	struct render_data render_data;
-	struct triangle triangle;
+	struct triangle triangle = {0};
 
 	/* For polygon and line rendering commands, the receive DMA block
 	ready bit gets cleared immediately after receiving the command word. */
@@ -1821,7 +1815,7 @@ void cmd_shaded_4p_poly(struct gpu *gpu, bool opaque)
 {
 	union cmd_shaded_poly cmd;
 	struct render_data render_data;
-	struct triangle triangle;
+	struct triangle triangle = {0};
 
 	/* For polygon and line rendering commands, the receive DMA block
 	ready bit gets cleared immediately after receiving the command word. */

@@ -267,6 +267,12 @@ test_psx_timer_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_VIDEO_GPU
 emux_SOURCES += controllers/video/gpu.c
+check_PROGRAMS += test-psx-gpu
+TESTS += test-psx-gpu
+test_psx_gpu_SOURCES = tests/psx_gpu.c controllers/video/gpu.c \
+	main/clock.c main/event.c main/memory.c main/resource.c
+test_psx_gpu_CPPFLAGS = -I$(srcdir)/include
+test_psx_gpu_LDADD = -lm
 endif
 if CONFIG_CONTROLLER_VIDEO_LCDC
 emux_SOURCES += controllers/video/lcdc.c

@@ -1,0 +1,134 @@
+#include <assert.h>
+#include <clock.h>
+#include <controller.h>
+#include <cpu.h>
+#include <event.h>
+#include <memory.h>
+#include <video.h>
+
+#define XY(x, y) ((uint32_t)(x) | ((uint32_t)(y) << 16))
+#define UV(v) ((uint32_t)(v) << 8)
+#define PAGE_15BIT (0x0101u << 16)
+
+struct list_link *controllers;
+static int width;
+static int height;
+
+static void discard_log(enum log_level level, const char *fmt, ...)
+{
+	(void)level;
+	(void)fmt;
+}
+
+log_print_t log_cb = discard_log;
+
+void cpu_interrupt(int irq)
+{
+	(void)irq;
+	assert(0 && "unexpected GPU IRQ");
+}
+
+bool video_init(struct video_specs *vs)
+{
+	video_set_size(vs->width, vs->height);
+	return true;
+}
+
+void video_set_size(int w, int h)
+{
+	width = w;
+	height = h;
+}
+
+void video_get_size(int *w, int *h)
+{
+	*w = width;
+	*h = height;
+}
+
+void video_deinit(void) {}
+void video_lock(void) {}
+void video_unlock(void) {}
+void video_update(void) {}
+
+void video_set_pixel(int x, int y, struct color color)
+{
+	(void)x;
+	(void)y;
+	(void)color;
+}
+
+static void gp0(uint32_t word)
+{
+	memory_writel(0, word, 0);
+}
+
+static uint16_t read_pixel(unsigned int x, unsigned int y)
+{
+	gp0(0xc0000000);
+	gp0(XY(x, y));
+	gp0(XY(1, 1));
+	return memory_readl(0, 0);
+}
+
+static void textured_triangle(uint32_t p1, uint32_t p2, uint32_t p3,
+	unsigned int v1, unsigned int v2, unsigned int v3)
+{
+	gp0(0x25000000);
+	gp0(p1);
+	gp0(UV(v1));
+	gp0(p2);
+	gp0(PAGE_15BIT | UV(v2));
+	gp0(p3);
+	gp0(UV(v3));
+}
+
+int main(void)
+{
+	struct resource resources[] = {
+		MEM("mem", 0, 0, 7),
+		DMA("dma", 2),
+		CLK("clk", 53222400),
+		IRQ("vblk_irq", 0),
+		IRQ("gpu_irq", 1)
+	};
+	struct controller_instance instance = {
+		.resources = resources,
+		.num_resources = 5
+	};
+	struct list_link *link = controllers;
+	struct controller *controller = list_get_next(&link);
+	unsigned int i;
+
+	assert(controller && controller->init(&instance));
+	controller->reset(&instance);
+
+	/* One texel per row; its word is exactly V + 1. */
+	gp0(0xa0000000);
+	gp0(XY(64, 0));
+	gp0(XY(1, 64));
+	for (i = 0; i < 64; i += 2)
+		gp0((i + 1) | ((i + 2) << 16));
+	gp0(0xe3000000);
+	gp0(0xe4000000 | 1023 | (511 << 10));
+
+	/* V varies horizontally even though U stays constant. */
+	textured_triangle(XY(10, 10), XY(18, 10), XY(10, 18), 0, 32, 0);
+	assert(read_pixel(11, 11) == 5);
+	assert(read_pixel(15, 11) == 21);
+
+	/* Reversed winding and a split triangle both retain the gradient. */
+	textured_triangle(XY(38, 10), XY(30, 10), XY(30, 18), 32, 0, 0);
+	assert(read_pixel(31, 11) == 5);
+	assert(read_pixel(35, 11) == 21);
+	textured_triangle(XY(50, 8), XY(58, 12), XY(50, 20), 0, 32, 0);
+	assert(read_pixel(51, 14) == 5);
+	assert(read_pixel(54, 14) == 17);
+
+	clock_remove_all();
+	memory_region_remove_all();
+	dma_channel_remove_all();
+	event_remove_all();
+	controller->deinit(&instance);
+	return 0;
+}
