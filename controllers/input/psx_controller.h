@@ -5,6 +5,7 @@ struct psx_peripheral {
 	void *priv_data;
 	int port;
 	bool (*send)(struct psx_peripheral *peripheral, uint8_t *data);
+	void (*deselect)(struct psx_peripheral *peripheral);
 	void (*receive)(struct psx_peripheral *peripheral, uint8_t data);
 };
 

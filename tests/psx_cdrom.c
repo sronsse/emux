@@ -22,6 +22,7 @@ static struct clock *cmd_clock;
 static struct clock *data_clock;
 static unsigned int irqs;
 static int audio_fixture;
+static bool bad_subq;
 static struct psx_cd_audio audio;
 
 struct list_link *controllers;
@@ -53,11 +54,11 @@ void cdrom_deinit(void) { }
 int cdrom_get_first_track_num(void) { return 1; }
 int cdrom_get_last_track_num(void) { return 1; }
 int cdrom_get_track_from_sector(int sector) { (void)sector; return 1; }
+bool cdrom_subq_bad_crc(int sector) { return bad_subq && sector == 1; }
 int cdrom_get_sector_from_msf(struct msf *msf) { (void)msf; return 0; }
 struct msf cdrom_get_msf_from_sector(int sector)
 {
-	(void)sector;
-	return (struct msf){0};
+	return (struct msf){ .s = 2, .f = sector };
 }
 
 struct msf cdrom_get_msf_from_track(int track)
@@ -174,6 +175,47 @@ static void test_sector_fifo(void)
 	assert(readb(REG_DATA) == 0x41);
 }
 
+static void assert_subq_position(unsigned int sector)
+{
+	const uint8_t expected[] = { 1, 1, 0, 0, sector, 0, 2, sector };
+	unsigned int i;
+
+	command(0x11);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	for (i = 0; i < sizeof(expected); i++)
+		assert(readb(REG_RESPONSE) == expected[i]);
+	ack();
+}
+
+static void test_subq_bad_crc(void)
+{
+	unsigned int sector;
+
+	bad_subq = true;
+	command(0x06);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	ack();
+	current_clock = data_clock;
+	data_clock->tick(data_clock->data);
+	for (sector = 0; sector <= 2; sector++) {
+		current_clock = data_clock;
+		data_clock->tick(data_clock->data);
+		assert((readb(REG_IRQ_FLAGS) & 7) == 1);
+		(void)readb(REG_RESPONSE);
+		ack();
+		assert_subq_position(sector == 1 ? 0 : sector);
+	}
+	bad_subq = false;
+	writeb(REG_INDEX, 0);
+	writeb(2, 0);
+	writeb(2, 2);
+	writeb(2, 0);
+	command(0x02);
+	(void)readb(REG_RESPONSE);
+	ack();
+}
+
 static void test_xa_and_cdda(void)
 {
 	struct psx_audio_frame sample;
@@ -258,7 +300,12 @@ int main(void)
 	ack();
 	command(0x01);
 	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
 	ack();
+	test_subq_bad_crc();
+	controller->reset(&instance);
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
 	test_sector_fifo();
 	test_xa_and_cdda();
 	controller->deinit(&instance);

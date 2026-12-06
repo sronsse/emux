@@ -218,7 +218,8 @@ emux_SOURCES += controllers/input/psx_controller.c
 check_PROGRAMS += test-psx-controller
 TESTS += test-psx-controller
 test_psx_controller_SOURCES = tests/psx_controller.c \
-	controllers/input/psx_controller.c main/clock.c main/memory.c \
+	controllers/input/psx_controller.c controllers/input/psx_dualshock.c \
+	main/clock.c main/memory.c \
 	main/resource.c
 test_psx_controller_CPPFLAGS = -I$(srcdir)/include
 emux_SOURCES += controllers/input/psx_controller.h

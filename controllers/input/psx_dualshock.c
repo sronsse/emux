@@ -10,6 +10,7 @@
 struct psx_dualshock {
 	uint8_t counter;
 	bool active;
+	bool address_seen;
 	uint16_t state;
 	struct input_config input_config;
 };
@@ -93,20 +94,23 @@ bool psx_dualshock_send(struct psx_peripheral *peripheral, uint8_t *data)
 	return ds->active;
 }
 
+static void psx_dualshock_deselect(struct psx_peripheral *peripheral)
+{
+	struct psx_dualshock *ds = peripheral->priv_data;
+
+	ds->active = false;
+	ds->address_seen = false;
+	ds->counter = 0;
+}
+
 void psx_dualshock_receive(struct psx_peripheral *peripheral, uint8_t data)
 {
 	struct psx_dualshock *ds = peripheral->priv_data;
 
-	/* Handle received command */
-	switch (data) {
-	case 0x01:
-		/* Activate and reset counter */
-		ds->active = true;
-		ds->counter = 0;
-		break;
-	default:
-		/* Discard all other commands */
-		break;
+	/* Only the first byte under /ATT addresses a controller. */
+	if (!ds->address_seen) {
+		ds->address_seen = true;
+		ds->active = data == 0x01;
 	}
 }
 
@@ -139,6 +143,7 @@ bool psx_dualshock_init(struct controller_instance *instance)
 
 	/* Fill send/receive handlers */
 	peripheral->send = psx_dualshock_send;
+	peripheral->deselect = psx_dualshock_deselect;
 	peripheral->receive = psx_dualshock_receive;
 
 	/* Get PSX controller instance from machine data and register to it */
@@ -167,8 +172,7 @@ void psx_dualshock_reset(struct controller_instance *instance)
 	struct psx_dualshock *ds = peripheral->priv_data;
 
 	/* Reset data */
-	ds->counter = 0;
-	ds->active = false;
+	psx_dualshock_deselect(peripheral);
 	ds->state = 0xFFFF;
 }
 

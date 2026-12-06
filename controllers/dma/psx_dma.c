@@ -295,9 +295,14 @@ void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch)
 	if (chcr->sync_mode == MODE_TRANSFER_ALL)
 		chcr->start_trigger = 0;
 
-	/* Make sure main clock is enabled and halt CPU */
+	/* Request-mode MDEC output occurs in slices. Keep the CPU running
+	 * during the transfer's timing window so software can finish arming
+	 * the decode before the output-complete interrupt. The payload is
+	 * still moved in bulk and completion uses the DMA clock as usual.
+	 */
 	psx_dma->clock.enabled = true;
-	cpu_halt(true);
+	if (ch != 1 || chcr->sync_mode != MODE_SYNC_TO_REQUESTS)
+		cpu_halt(true);
 }
 
 void psx_dma_end_transfer(struct psx_dma *psx_dma, int ch)

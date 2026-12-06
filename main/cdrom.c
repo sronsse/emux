@@ -109,6 +109,12 @@ bool cdrom_read_sector(void *buf, int sect, enum cdrom_read_mode read_mode)
 	return false;
 }
 
+bool cdrom_subq_bad_crc(int sector)
+{
+	return frontend && frontend->subq_bad_crc &&
+		frontend->subq_bad_crc(frontend, sector);
+}
+
 void cdrom_deinit()
 {
 	if (!frontend)

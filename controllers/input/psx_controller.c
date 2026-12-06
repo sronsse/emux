@@ -262,9 +262,20 @@ void psx_ctrl_writew(struct psx_ctrl *ctrl, uint16_t w, address_t address)
 	psx_ctrl_writel(ctrl, w, address);
 }
 
+static void psx_ctrl_deselect(struct psx_ctrl *ctrl, int port)
+{
+	struct psx_peripheral *peripheral;
+	struct list_link *link = ctrl->peripherals;
+
+	while ((peripheral = list_get_next(&link)))
+		if (peripheral->port == port && peripheral->deselect)
+			peripheral->deselect(peripheral);
+}
+
 void psx_ctrl_writel(struct psx_ctrl *ctrl, uint32_t l, address_t address)
 {
 	union joy_tx_data joy_tx_data;
+	union joy_ctrl old_ctrl;
 
 	/* Materialize the old baud phase before changing register state. */
 	psx_ctrl_update_idle_baud(ctrl);
@@ -298,6 +309,7 @@ void psx_ctrl_writel(struct psx_ctrl *ctrl, uint32_t l, address_t address)
 		ctrl->joy_mode.raw = l;
 		break;
 	case JOY_CTRL:
+		old_ctrl = ctrl->joy_ctrl;
 		/* Write register */
 		ctrl->joy_ctrl.raw = l;
 
@@ -322,6 +334,10 @@ void psx_ctrl_writel(struct psx_ctrl *ctrl, uint32_t l, address_t address)
 			ctrl->joy_ctrl.raw = 0;
 			ctrl->joy_baud = DEFAULT_BAUD;
 		}
+
+		if (old_ctrl.joyn_output && (!ctrl->joy_ctrl.joyn_output ||
+		    old_ctrl.desired_slot_num != ctrl->joy_ctrl.desired_slot_num))
+			psx_ctrl_deselect(ctrl, old_ctrl.desired_slot_num + 1);
 
 		/* Lower write-only and unused bits (always 0 when read) */
 		ctrl->joy_ctrl.acknowledge = 0;

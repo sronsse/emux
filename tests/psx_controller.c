@@ -3,6 +3,8 @@
 #include <clock.h>
 #include <cpu.h>
 #include <memory.h>
+#include <input.h>
+#include <string.h>
 
 struct list_link *controllers;
 
@@ -26,6 +28,73 @@ static void tick(unsigned int n)
 		clock_tick_all(false);
 }
 
+void input_register(struct input_config *config, bool restore)
+{
+	(void)config;
+	(void)restore;
+}
+
+void input_unregister(struct input_config *config)
+{
+	(void)config;
+}
+
+static struct controller *find_controller(const char *name)
+{
+	struct list_link *link = controllers;
+	struct controller *controller;
+
+	while ((controller = list_get_next(&link)))
+		if (!strcmp(controller->name, name))
+			return controller;
+	return NULL;
+}
+
+static uint8_t transfer(uint8_t value)
+{
+	memory_writeb(0, value, 0);
+	tick(220);
+	assert(memory_readl(0, 4) & (1u << 2));
+	return memory_readb(0, 0);
+}
+
+static void test_controller_packet(struct controller_instance *psx)
+{
+	struct resource resources[] = { PORT("port", 1, 1) };
+	struct controller_instance instance = {
+		.resources = resources,
+		.num_resources = 1,
+		.mach_data = psx
+	};
+	struct controller *pad = find_controller("psx_dualshock");
+
+	assert(pad && pad->init(&instance));
+	pad->reset(&instance);
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x43) == 0x41);
+	assert(transfer(0x00) == 0x5a);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x00) == 0xff); /* Data 01 did not restart the packet. */
+	memory_writew(0, 0, 0x0a);
+
+	/* A memory-card address must not arm the pad, even if 01 follows. */
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x81) == 0xff);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x00) == 0xff);
+	memory_writew(0, 0, 0x0a);
+
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x42) == 0x41);
+	memory_writew(0, 0, 0x0a); /* Abort this packet after its ID. */
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x81) == 0xff); /* No leaked 5A from the old poll. */
+	memory_writew(0, 0, 0x0a);
+	pad->deinit(&instance);
+}
+
 int main(void)
 {
 	struct resource resources[] = {
@@ -37,8 +106,7 @@ int main(void)
 		.resources = resources,
 		.num_resources = 3
 	};
-	struct list_link *link = controllers;
-	struct controller *controller = list_get_next(&link);
+	struct controller *controller = find_controller("psx_controller");
 
 	assert(controller && controller->init(&instance));
 	controller->reset(&instance);
@@ -68,6 +136,7 @@ int main(void)
 	assert(memory_readl(0, 4) & (1u << 1));
 	assert(memory_readb(0, 0) == 0xff);
 
+	test_controller_packet(&instance);
 	clock_remove_all();
 	memory_region_remove_all();
 	controller->deinit(&instance);

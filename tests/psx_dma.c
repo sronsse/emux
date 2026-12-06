@@ -78,6 +78,29 @@ static void complete(unsigned int channel)
 	assert(!halted);
 }
 
+static void test_mdec_output_is_asynchronous(void)
+{
+	unsigned int before = irq_count;
+
+	writel(DPCR, 8u << (1 * 4));
+	writel(DICR, MASTER_ENABLE | ENABLE(1));
+	writel(MADR(1), 0x1000);
+	writel(BCR(1), 0x00010020);
+	writel(CHCR(1), 0x01000200);
+	assert(!halted && irq_count == before);
+	assert(readl(CHCR(1)) & 0x01000000);
+
+	current_clock->tick(current_clock->data);
+	assert(!halted && irq_count == before);
+	assert(readl(CHCR(1)) & 0x01000000);
+
+	current_clock->tick(current_clock->data);
+	assert(!halted && irq_count == before + 1);
+	assert(!(readl(CHCR(1)) & 0x01000000));
+	assert((readl(DICR) & (MASTER_FLAG | FLAG(1))) ==
+		(MASTER_FLAG | FLAG(1)));
+}
+
 int main(void)
 {
 	struct resource resources[] = {
@@ -121,6 +144,7 @@ int main(void)
 	assert(irq_count == 2);
 	assert(regs->mops->readw(regs->data, DICR + 2) == 0x8090);
 	assert(readl(0x78) == 0);
+	test_mdec_output_is_asynchronous();
 	memory_region_remove_all();
 	controller->deinit(&instance);
 	return 0;

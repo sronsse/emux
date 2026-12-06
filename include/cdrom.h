@@ -52,6 +52,7 @@ struct cdrom_frontend {
 	int (*get_last_track_num)(struct cdrom_frontend *fe);
 	bool (*read_sector)(struct cdrom_frontend *fe, void *buf, int sect,
 		enum cdrom_read_mode read_mode);
+	bool (*subq_bad_crc)(struct cdrom_frontend *fe, int sector);
 	void (*deinit)(struct cdrom_frontend *fe);
 };
 
@@ -63,6 +64,7 @@ int cdrom_get_track_from_sector(int sector);
 int cdrom_get_first_track_num();
 int cdrom_get_last_track_num();
 bool cdrom_read_sector(void *buf, int sect, enum cdrom_read_mode read_mode);
+bool cdrom_subq_bad_crc(int sector);
 void cdrom_deinit();
 
 extern struct list_link *cdrom_frontends;

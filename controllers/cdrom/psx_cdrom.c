@@ -1556,32 +1556,35 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 		size = off + CDROM_M2F1_SECTOR_SIZE;
 	}
 
-	/* Retrieve sector MSF equivalent */
-	sect_msf = cdrom_get_msf_from_sector(cdrom->loc);
-
-	/* Retrieve track MSF and location */
+	/* The CD controller retains the last valid SubQ position on bad CRC. */
 	track = cdrom_get_track_from_sector(cdrom->loc);
-	track_msf = cdrom_get_msf_from_track(track);
-	track_loc = cdrom_get_sector_from_msf(&track_msf);
+	if (!cdrom_subq_bad_crc(cdrom->loc)) {
+		/* Retrieve sector MSF equivalent */
+		sect_msf = cdrom_get_msf_from_sector(cdrom->loc);
 
-	/* Compute relative location and MSF equivalent */
-	rel_loc = cdrom->loc - track_loc;
-	rel_msf.m = (rel_loc / SECTORS_PER_SEC) / SECS_PER_MIN;
-	rel_msf.s = (rel_loc / SECTORS_PER_SEC) % SECS_PER_MIN;
-	rel_msf.f = rel_loc % SECTORS_PER_SEC;
+		/* Retrieve track MSF and location */
+		track_msf = cdrom_get_msf_from_track(track);
+		track_loc = cdrom_get_sector_from_msf(&track_msf);
 
-	/* Fill position information - this should normally be retrieved from
-	Subchannel Q with ADR = 1, typically intended for displaying the current
-	audio position during playback. Here we simulate this data by using
-	available sector and track information. All results are in BCD. */
-	cdrom->pos.track = track;
-	cdrom->pos.index = 1;
-	cdrom->pos.mm = rel_msf.m;
-	cdrom->pos.ss = rel_msf.s;
-	cdrom->pos.sect = rel_msf.f;
-	cdrom->pos.amm = sect_msf.m;
-	cdrom->pos.ass = sect_msf.s;
-	cdrom->pos.asect = sect_msf.f;
+		/* Compute relative location and MSF equivalent */
+		rel_loc = cdrom->loc - track_loc;
+		rel_msf.m = (rel_loc / SECTORS_PER_SEC) / SECS_PER_MIN;
+		rel_msf.s = (rel_loc / SECTORS_PER_SEC) % SECS_PER_MIN;
+		rel_msf.f = rel_loc % SECTORS_PER_SEC;
+
+		/* Fill position information - this should normally be retrieved from
+		Subchannel Q with ADR = 1, typically intended for displaying the current
+		audio position during playback. Here we simulate this data by using
+		available sector and track information. All results are in BCD. */
+		cdrom->pos.track = track;
+		cdrom->pos.index = 1;
+		cdrom->pos.mm = rel_msf.m;
+		cdrom->pos.ss = rel_msf.s;
+		cdrom->pos.sect = rel_msf.f;
+		cdrom->pos.amm = sect_msf.m;
+		cdrom->pos.ass = sect_msf.s;
+		cdrom->pos.asect = sect_msf.f;
+	}
 
 	/* Increment location */
 	cdrom->loc++;

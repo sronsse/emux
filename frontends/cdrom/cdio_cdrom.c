@@ -1,3 +1,7 @@
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <cdio/cdio.h>
 #include <cdio/logging.h>
 #include <cdio/util.h>
@@ -19,6 +23,8 @@ static void libcdio_log(cdio_log_level_t level, const char *message);
 
 struct cdio_data {
 	CdIo_t *cdio;
+	int *sbi_sectors;
+	size_t sbi_count;
 };
 
 void libcdio_log(cdio_log_level_t level, const char *message)
@@ -149,6 +155,112 @@ bool libcdio_read_sector(struct cdrom_frontend *fe, void *buf, int sect,
 	return true;
 }
 
+
+static int sbi_sector_compare(const void *a, const void *b)
+{
+	int l = *(const int *)a;
+	int r = *(const int *)b;
+
+	return (l > r) - (l < r);
+}
+
+static bool sbi_is_bcd(unsigned char value)
+{
+	return (value >> 4) < 10 && (value & 15) < 10;
+}
+
+static void libcdio_load_sbi(struct cdio_data *data, const char *source)
+{
+	unsigned char header[4], payload[10];
+	const char *suffix;
+	char *path;
+	FILE *file;
+	size_t stem, count = 0, capacity = 0, n;
+	int *sectors = NULL;
+
+	if (!source)
+		return;
+	suffix = strrchr(source, '.');
+	if (!suffix || (strchr(suffix, '/') != NULL))
+		return;
+	stem = suffix - source;
+	path = malloc(stem + sizeof(".sbi"));
+	if (!path)
+		return;
+	memcpy(path, source, stem);
+	memcpy(path + stem, ".sbi", sizeof(".sbi"));
+	file = fopen(path, "rb");
+	if (!file) {
+		if (errno != ENOENT)
+			LOG_W("cdio: could not open SubQ sidecar \"%s\"!\n", path);
+		free(path);
+		return;
+	}
+
+	if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
+	    memcmp(header, "SBI\0", sizeof(header)))
+		goto bad_file;
+	while ((n = fread(header, 1, sizeof(header), file)) != 0) {
+		size_t size;
+		int sector;
+
+		if (n != sizeof(header) || !sbi_is_bcd(header[0]) ||
+		    !sbi_is_bcd(header[1]) || !sbi_is_bcd(header[2]) ||
+		    header[1] >= 0x60 || header[2] >= 0x75)
+			goto bad_file;
+		switch (header[3]) {
+		case 1: size = 10; break;
+		case 2:
+		case 3: size = 3; break;
+		default: goto bad_file;
+		}
+		if (fread(payload, 1, size, file) != size)
+			goto bad_file;
+		/* SBI records mark invalid SubQ checksums. The alternate bytes
+		 * are not latched by the emulated drive. */
+		sector = (cdio_from_bcd8(header[0]) * 60 +
+			cdio_from_bcd8(header[1])) * 75 +
+			cdio_from_bcd8(header[2]) - 150;
+		if (count == capacity) {
+			int *next;
+
+			/* There are under 450,000 distinct LSNs in the BCD
+			 * address range; limit allocation for malformed files. */
+			if (capacity >= 524288)
+				goto bad_file;
+			capacity = capacity ? capacity * 2 : 32;
+			next = realloc(sectors, capacity * sizeof(*sectors));
+			if (!next)
+				goto bad_file;
+			sectors = next;
+		}
+		sectors[count++] = sector;
+	}
+	if (ferror(file))
+		goto bad_file;
+	if (count)
+		qsort(sectors, count, sizeof(*sectors), sbi_sector_compare);
+	data->sbi_sectors = sectors;
+	data->sbi_count = count;
+	LOG_I("cdio: loaded %zu invalid SubQ positions from \"%s\"\n", count, path);
+	goto done;
+
+bad_file:
+	LOG_W("cdio: ignoring invalid SubQ sidecar \"%s\"!\n", path);
+	free(sectors);
+done:
+	fclose(file);
+	free(path);
+}
+
+static bool libcdio_subq_bad_crc(struct cdrom_frontend *fe, int sector)
+{
+	struct cdio_data *data = fe->priv_data;
+
+	return data->sbi_count && bsearch(&sector, data->sbi_sectors,
+		data->sbi_count, sizeof(*data->sbi_sectors), sbi_sector_compare);
+}
+
 bool libcdio_init(struct cdrom_frontend *fe, char *source)
 {
 	struct cdio_data *data;
@@ -185,6 +297,7 @@ bool libcdio_init(struct cdrom_frontend *fe, char *source)
 		return false;
 	}
 
+	libcdio_load_sbi(data, source);
 	return true;
 }
 
@@ -192,6 +305,7 @@ void libcdio_deinit(struct cdrom_frontend *fe)
 {
 	struct cdio_data *data = fe->priv_data;
 	cdio_destroy(data->cdio);
+	free(data->sbi_sectors);
 	free(data);
 }
 
@@ -204,6 +318,7 @@ CDROM_START(cdio)
 	.get_first_track_num = libcdio_get_first_track_num,
 	.get_last_track_num = libcdio_get_last_track_num,
 	.read_sector = libcdio_read_sector,
+	.subq_bad_crc = libcdio_subq_bad_crc,
 	.deinit = libcdio_deinit
 CDROM_END
 

@@ -121,6 +121,10 @@ RUNNING EMUX
   Certain machines also have a subset of options. These are displayed below the
   main ones described above.
 
+  For PlayStation BIN/CUE images opened with --cdrom=cdio, a matching SBI
+  sidecar (e.g. game.sbi next to game.cue) preserves disc-specific invalid
+  SubQ positions. Keep the sidecar with its matching disc revision.
+
   Note: when configuring the project, you may also specify a default command
   line, with the option of replacing, extending, or forcing it.
 
