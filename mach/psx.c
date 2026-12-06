@@ -6,6 +6,7 @@
 #include <log.h>
 #include <machine.h>
 #include <memory.h>
+#include <psx_audio.h>
 #include <resource.h>
 #include <util.h>
 
@@ -62,6 +63,7 @@
 #define TMR1_IRQ		5
 #define TMR2_IRQ		6
 #define CTRL_IRQ		7
+#define SPU_IRQ			9
 
 /* Controller peripheral ports */
 #define DUALSHOCK_PORT		1
@@ -71,6 +73,7 @@ struct psx_data {
 	uint8_t *bios;
 	struct region ram_region;
 	struct region bios_region;
+	struct psx_cd_audio cd_audio;
 };
 
 static bool psx_init(struct machine *machine);
@@ -175,7 +178,9 @@ static struct controller_instance mdec_instance = {
 /* SPU */
 static struct resource spu_resources[] = {
 	MEM("mem", CPU_BUS_ID, SPU_START, SPU_END),
-	DMA("dma", SPU_DMA_CHANNEL)
+	DMA("dma", SPU_DMA_CHANNEL),
+	IRQ("irq", SPU_IRQ),
+	CLK("clk", CPU_CLOCK_RATE)
 };
 
 static struct controller_instance spu_instance = {
@@ -240,6 +245,9 @@ bool psx_init(struct machine *machine)
 	data->bios_region.mops = &rom_mops;
 	data->bios_region.data = data->bios;
 	memory_region_add(&data->bios_region);
+
+	cdrom_instance.mach_data = &data->cd_audio;
+	spu_instance.mach_data = &data->cd_audio;
 
 	/* Add controllers and CPU */
 	if (!cpu_add(&cpu_instance) ||

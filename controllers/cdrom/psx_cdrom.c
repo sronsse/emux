@@ -6,6 +6,7 @@
 #include <cpu.h>
 #include <env.h>
 #include <memory.h>
+#include <psx_audio.h>
 #include <util.h>
 
 #define INDEX_OFFSET		4
@@ -210,7 +211,24 @@ struct pos {
 	int asect;
 };
 
+struct xa_channel {
+	int last, older;
+};
+
+struct xa_decoder {
+	struct xa_channel ch[2];
+	int left, right;
+	unsigned int phase;
+	uint8_t file, channel, coding;
+	bool locked;
+};
+
 struct psx_cdrom {
+	struct psx_cd_audio *audio;
+	struct xa_decoder xa;
+	uint8_t filter_file, filter_channel;
+	uint8_t vol_ll, vol_lr, vol_rl, vol_rr;
+	int play_track;
 	union index_status index_status;
 	union int_enable int_enable;
 	union int_flag_r int_flag;
@@ -306,6 +324,128 @@ void cmd_handle_status(struct psx_cdrom *cdrom, uint8_t error)
 	cdrom->cmd.resp = (error == 0) ? INT3 : INT5;
 }
 
+static void xa_reset(struct psx_cdrom *cdrom)
+{
+	memset(&cdrom->xa, 0, sizeof(cdrom->xa));
+	if (cdrom->audio) {
+		cdrom->audio->read_pos = 0;
+		cdrom->audio->count = 0;
+		cdrom->audio->xa = false;
+	}
+}
+
+static int16_t xa_decode_sample(struct xa_channel *ch, unsigned int param,
+	int value)
+{
+	static const int pos[] = {0, 60, 115, 98};
+	static const int neg[] = {0, 0, -52, -55};
+	unsigned int filter = (param >> 4) & 3;
+	unsigned int shift = param & 15;
+	int sample;
+
+	if (shift > 12)
+		shift = 9;
+	sample = (value >> shift) +
+		((ch->last * pos[filter] + ch->older * neg[filter] + 32) >> 6);
+	ch->older = ch->last;
+	ch->last = psx_audio_clamp(sample);
+	return ch->last;
+}
+
+static void xa_resample(struct psx_cdrom *cdrom, int left, int right,
+	unsigned int divisor)
+{
+	struct xa_decoder *xa = &cdrom->xa;
+
+	/* 44.1/37.8 = 7/6; 44.1/18.9 = 7/3. Keep phase across sectors.
+	 * Linear interpolation is used in place of the hardware FIR.
+	 */
+	xa->phase += 7;
+	while (xa->phase >= divisor) {
+		int fraction;
+		xa->phase -= divisor;
+		fraction = 7 - xa->phase;
+		psx_cd_audio_push(cdrom->audio,
+			xa->left + (left - xa->left) * fraction / 7,
+			xa->right + (right - xa->right) * fraction / 7);
+	}
+	xa->left = left;
+	xa->right = right;
+}
+
+static int16_t xa_decode_unit(struct xa_channel *ch, const uint8_t *group,
+	unsigned int unit, unsigned int n, bool eight)
+{
+	int sample = group[16 + 4 * n + (eight ? unit : unit / 2)];
+
+	if (eight)
+		sample = (sample < 128 ? sample : sample - 256) * 256;
+	else {
+		sample = (sample >> ((unit & 1) * 4)) & 15;
+		sample = (sample < 8 ? sample : sample - 16) * 4096;
+	}
+	return xa_decode_sample(ch, group[4 + unit], sample);
+}
+
+static void xa_decode_sector(struct psx_cdrom *cdrom, const uint8_t *sector)
+{
+	unsigned int coding = sector[19];
+	bool stereo = coding & 1;
+	bool eight = coding & 0x10;
+	unsigned int divisor = coding & 4 ? 3 : 6;
+	unsigned int units = eight ? 4 : 8;
+	unsigned int group, unit, n;
+	struct xa_decoder *xa = &cdrom->xa;
+
+	if (cdrom->mode.xa_filter && (sector[16] != cdrom->filter_file ||
+		sector[17] != cdrom->filter_channel))
+		return;
+
+	if (xa->locked && (xa->file != sector[16] || xa->channel != sector[17]))
+		return;
+	if (!xa->locked || xa->coding != coding) {
+		memset(xa, 0, sizeof(*xa));
+		xa->locked = true;
+		xa->file = sector[16];
+		xa->channel = sector[17];
+		xa->coding = coding;
+	}
+
+	cdrom->audio->xa = true;
+	for (group = 0; group < 18; group++) {
+		const uint8_t *block = sector + 24 + 128 * group;
+		for (unit = 0; unit < units; unit += stereo ? 2 : 1)
+			for (n = 0; n < 28; n++) {
+				int left = xa_decode_unit(&xa->ch[0], block, unit,
+					n, eight);
+				int right = stereo ? xa_decode_unit(&xa->ch[1],
+					block, unit + 1, n, eight) : left;
+				xa_resample(cdrom, left, right, divisor);
+			}
+	}
+	if (sector[18] & 0x80)
+		xa->locked = false;
+}
+
+static void cdda_decode_sector(struct psx_cdrom *cdrom, const uint8_t *sector)
+{
+	int i;
+
+	/* Raw data sectors are not audio. The sync pattern distinguishes
+	 * them even on a mixed-mode image read through the audio API.
+	 */
+	static const uint8_t sync[] = {0, 255, 255, 255, 255, 255,
+		255, 255, 255, 255, 255, 0};
+	if (!cdrom->audio || !memcmp(sector, sync, sizeof(sync)))
+		return;
+
+	for (i = 0; i < CDROM_CD_DA_SECTOR_SIZE; i += 4) {
+		int16_t l = sector[i] | (sector[i + 1] << 8);
+		int16_t r = sector[i + 2] | (sector[i + 3] << 8);
+		psx_cd_audio_push(cdrom->audio, l, r);
+	}
+}
+
 /* 01h: Getstat -> INT3(stat) */
 void cmd_get_stat(struct psx_cdrom *cdrom)
 {
@@ -352,11 +492,43 @@ void cmd_set_loc(struct psx_cdrom *cdrom)
 
 	/* Update internal location */
 	cdrom->loc = cdrom_get_sector_from_msf(&msf);
+	xa_reset(cdrom);
 
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
 
 	/* Complete command */
+	cdrom->cmd.complete = true;
+}
+
+/* 03h: Play -> INT3(stat), then CD-DA sectors. */
+static void cmd_play(struct psx_cdrom *cdrom)
+{
+	struct msf msf;
+	uint8_t track = 0;
+
+	if (cdrom->drive_status == DRIVE_NO_DISC) {
+		cmd_handle_status(cdrom, ERR_CANNOT_RESPOND);
+		cdrom->cmd.complete = true;
+		return;
+	}
+	if (param_fifo_dequeue(cdrom, &track) && track) {
+		track = FROM_BCD(track);
+		if (track < cdrom_get_first_track_num() ||
+			track > cdrom_get_last_track_num()) {
+			cmd_handle_status(cdrom, ERR_INVALID_PARAM);
+			cdrom->cmd.complete = true;
+			return;
+		}
+		msf = cdrom_get_msf_from_track(track);
+		cdrom->loc = cdrom_get_sector_from_msf(&msf);
+	}
+	xa_reset(cdrom);
+	cdrom->play_track = cdrom_get_track_from_sector(cdrom->loc);
+	cdrom->stat.state_bits = STATE_PLAY;
+	cdrom->reading = false;
+	cdrom->data_clock.enabled = true;
+	cmd_handle_status(cdrom, ERR_NO_ERROR);
 	cdrom->cmd.complete = true;
 }
 
@@ -430,6 +602,7 @@ void cmd_init(struct psx_cdrom *cdrom)
 		- Standby
 		- Abort all commands */
 		cdrom->mode.raw = 0;
+		xa_reset(cdrom);
 		cdrom->stat.spindle_motor = 1;
 		cdrom->stat.state_bits = STATE_NORMAL;
 		cdrom->cmd.pending = 0;
@@ -456,6 +629,9 @@ void cmd_mute(struct psx_cdrom *cdrom)
 		return;
 	}
 
+	if (cdrom->audio)
+		cdrom->audio->muted = true;
+
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
 
@@ -472,6 +648,9 @@ void cmd_demute(struct psx_cdrom *cdrom)
 		cdrom->cmd.complete = true;
 		return;
 	}
+
+	if (cdrom->audio)
+		cdrom->audio->muted = false;
 
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -501,6 +680,11 @@ void cmd_set_filter(struct psx_cdrom *cdrom)
 		return;
 	}
 
+	if (file != cdrom->filter_file || channel != cdrom->filter_channel)
+		xa_reset(cdrom);
+	cdrom->filter_file = file;
+	cdrom->filter_channel = channel;
+
 	/* Send status */
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
 
@@ -516,7 +700,9 @@ void cmd_set_mode(struct psx_cdrom *cdrom)
 	/* Dequeue mode (without error handling) */
 	param_fifo_dequeue(cdrom, &mode);
 
-	/* Update mode */
+	/* A source change invalidates XA prediction and queued data. */
+	if ((cdrom->mode.raw ^ mode) & 0x48)
+		xa_reset(cdrom);
 	cdrom->mode.raw = mode;
 
 	/* Send status */
@@ -972,13 +1158,31 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 				cdrom->data_clock.enabled = true;
 		}
 		break;
+	case VOL_RIGHT_RIGHT:
+		cdrom->vol_rr = b;
+		break;
+	case VOL_LEFT_LEFT:
+		cdrom->vol_ll = b;
+		break;
+	case VOL_RIGHT_LEFT:
+		cdrom->vol_rl = b;
+		break;
+	case VOL_LEFT_RIGHT:
+		cdrom->vol_lr = b;
+		break;
+	case VOL_APPLY:
+		if (cdrom->audio) {
+			cdrom->audio->xa_muted = (b & 1) != 0;
+			if (b & 0x20) {
+				cdrom->audio->ll = cdrom->vol_ll;
+				cdrom->audio->lr = cdrom->vol_lr;
+				cdrom->audio->rl = cdrom->vol_rl;
+				cdrom->audio->rr = cdrom->vol_rr;
+			}
+		}
+		break;
 	case SOUND_MAP_DATA:
 	case SOUND_MAP_INFO:
-	case VOL_RIGHT_RIGHT:
-	case VOL_LEFT_LEFT:
-	case VOL_RIGHT_LEFT:
-	case VOL_LEFT_RIGHT:
-	case VOL_APPLY:
 	default:
 		break;
 	}
@@ -1188,6 +1392,9 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 		case 0x02:
 			cmd_set_loc(cdrom);
 			break;
+		case 0x03:
+			cmd_play(cdrom);
+			break;
 		case 0x06:
 			cmd_readn(cdrom);
 			break;
@@ -1298,17 +1505,18 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	int track;
 	int size;
 	int off;
-	bool cdda;
+	bool playing = cdrom->stat.state_bits == STATE_PLAY;
+	bool raw, xa_sector;
 
 	/* Reset reading flag and disable clock if needed */
-	if (cdrom->stat.state_bits != STATE_READ) {
+	if (!playing && cdrom->stat.state_bits != STATE_READ) {
 		cdrom->reading = false;
 		cdrom->data_clock.enabled = false;
 		return;
 	}
 
 	/* Handle read timings based on speed */
-	clock_consume((cdrom->mode.speed == 0) ?
+	clock_consume(playing ? 451584 : (cdrom->mode.speed == 0) ?
 		CYCLES_READ_SINGLE : CYCLES_READ_DOUBLE);
 
 	/* Handle initialization, waiting for next iteration */
@@ -1321,15 +1529,32 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	if (cdrom->int_flag.resp_received != INT0)
 		return;
 
-	/* Set mode, sector size, and offset based on mode register */
-	cdda = cdrom->mode.sector_size;
-	mode = cdda ? CDROM_READ_MODE_AUDIO : CDROM_READ_MODE_M2F1;
-	size = cdda ? CDROM_CD_DA_SECTOR_SIZE : CDROM_M2F1_SECTOR_SIZE;
-	off = cdda ? CDROM_CD_DA_OFFSET : CDROM_M2F1_OFFSET;
-
-	/* Read at current location */
-	if (!cdrom_read_sector(sector, cdrom->loc, mode))
+	/* XA needs the duplicated subheader and full form-2 payload. libcdio
+	 * exposes that data via its existing raw 2352-byte read path.
+	 */
+	raw = playing || cdrom->mode.sector_size ||
+		(cdrom->audio && cdrom->mode.xa_adpcm);
+	mode = raw ? CDROM_READ_MODE_AUDIO : CDROM_READ_MODE_M2F1;
+	if (!cdrom_read_sector(sector, cdrom->loc, mode)) {
+		if (playing) {
+			cdrom->stat.state_bits = STATE_NORMAL;
+			return;
+		}
 		LOG_W("CD-ROM read error!\n");
+		memset(sector, 0, sizeof(sector));
+	}
+
+	xa_sector = raw && cdrom->audio && cdrom->mode.xa_adpcm &&
+		sector[15] == 2 && (sector[18] & 0x64) == 0x64 &&
+		!memcmp(sector + 16, sector + 20, 4);
+
+	if (cdrom->mode.sector_size) {
+		size = CDROM_CD_DA_SECTOR_SIZE;
+		off = CDROM_CD_DA_OFFSET;
+	} else {
+		off = raw ? (sector[15] == 1 ? 16 : 24) : CDROM_M2F1_OFFSET;
+		size = off + CDROM_M2F1_SECTOR_SIZE;
+	}
 
 	/* Retrieve sector MSF equivalent */
 	sect_msf = cdrom_get_msf_from_sector(cdrom->loc);
@@ -1361,6 +1586,23 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	/* Increment location */
 	cdrom->loc++;
 
+	if (playing) {
+		if (cdrom->mode.auto_pause && track != cdrom->play_track) {
+			cdrom->stat.state_bits = STATE_NORMAL;
+			resp_fifo_enqueue(cdrom, cdrom->stat.raw);
+			cdrom->int_flag.resp_received = INT4;
+			if (cdrom->int_enable.bits & (1 << (INT4 - 1)))
+				cpu_interrupt(cdrom->irq);
+		} else
+			cdda_decode_sector(cdrom, sector);
+		return;
+	}
+	if (xa_sector) {
+		/* The drive routes real-time audio to the SPU, not to INT1/DMA. */
+		xa_decode_sector(cdrom, sector);
+		return;
+	}
+
 	/* Keep the sector associated with the pending DataReady interrupt
 	 * separate from the host-visible FIFO, which may still be in use.
 	 */
@@ -1389,6 +1631,7 @@ bool psx_cdrom_init(struct controller_instance *instance)
 	/* Allocate private structure */
 	instance->priv_data = calloc(1, sizeof(struct psx_cdrom));
 	cdrom = instance->priv_data;
+	cdrom->audio = instance->mach_data;
 
 	/* Set CD-ROM source (either physical CD-ROM or file) */
 	source = env_get_data_path();
@@ -1461,6 +1704,17 @@ bool psx_cdrom_init(struct controller_instance *instance)
 void psx_cdrom_reset(struct controller_instance *instance)
 {
 	struct psx_cdrom *cdrom = instance->priv_data;
+
+	/* Reset audio decoder and default to direct stereo routing. */
+	xa_reset(cdrom);
+	cdrom->filter_file = cdrom->filter_channel = 0;
+	cdrom->vol_ll = cdrom->vol_rr = 0x80;
+	cdrom->vol_lr = cdrom->vol_rl = 0;
+	if (cdrom->audio) {
+		cdrom->audio->ll = cdrom->audio->rr = 0x80;
+		cdrom->audio->lr = cdrom->audio->rl = 0;
+		cdrom->audio->muted = cdrom->audio->xa_muted = false;
+	}
 
 	/* Reset internal states */
 	cdrom->index_status.index = 0;

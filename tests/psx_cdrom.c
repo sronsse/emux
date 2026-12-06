@@ -6,6 +6,7 @@
 #include <controller.h>
 #include <env.h>
 #include <memory.h>
+#include <psx_audio.h>
 
 #define REG_INDEX	0
 #define REG_COMMAND	1
@@ -20,6 +21,8 @@ static struct region *regs;
 static struct clock *cmd_clock;
 static struct clock *data_clock;
 static unsigned int irqs;
+static int audio_fixture;
+static struct psx_cd_audio audio;
 
 struct list_link *controllers;
 struct clock *current_clock;
@@ -65,6 +68,31 @@ struct msf cdrom_get_msf_from_track(int track)
 
 bool cdrom_read_sector(void *dst, int sector, enum cdrom_read_mode mode)
 {
+	if (audio_fixture) {
+		uint8_t *p = dst;
+		unsigned int g;
+
+		assert(mode == CDROM_READ_MODE_AUDIO);
+		memset(p, 0, CDROM_CD_DA_SECTOR_SIZE);
+		if (audio_fixture == 2) {
+			/* CD-DA sample pair, with a nonsync header. */
+			p[0] = 0x34;
+			p[1] = 0x12;
+			p[2] = 0x00;
+			p[3] = 0xe0;
+			return true;
+		}
+		p[15] = 2;
+		p[16] = 1;
+		p[17] = 1;
+		p[18] = 0x64;
+		p[19] = 1; /* 37.8 kHz stereo, 4-bit sound units. */
+		memcpy(p + 20, p + 16, 4);
+		for (g = 0; g < 18; g++)
+			memset(p + 24 + g * 128 + 16, 0x27, 112);
+		return true;
+	}
+
 	assert(mode == CDROM_READ_MODE_M2F1);
 	memset(dst, 0x80 + sector, CDROM_M2F1_SECTOR_SIZE);
 	((uint8_t *)dst)[1] = 0x40 + sector;
@@ -84,6 +112,7 @@ static uint8_t readb(unsigned int reg)
 static void tick(void)
 {
 	assert(cmd_clock->enabled);
+	current_clock = cmd_clock;
 	cmd_clock->tick(cmd_clock->data);
 }
 
@@ -145,6 +174,61 @@ static void test_sector_fifo(void)
 	assert(readb(REG_DATA) == 0x41);
 }
 
+static void test_xa_and_cdda(void)
+{
+	struct psx_audio_frame sample;
+	unsigned int before;
+
+	/* Move back to LSN zero and read a synthetic XA sector. */
+	writeb(REG_INDEX, 1);
+	ack();
+	writeb(REG_INDEX, 0);
+	writeb(2, 0);
+	writeb(2, 2);
+	writeb(2, 0);
+	command(0x02);
+	ack();
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x40);
+	command(0x0e);
+	ack();
+
+	/* Activate a filter which does not match the fixture. */
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x48);
+	command(0x0e);
+	ack();
+	audio_fixture = 1;
+	current_clock = data_clock;
+	before = irqs;
+	data_clock->tick(data_clock->data);
+	assert(audio.count == 0 && irqs == before);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 0);
+
+	writeb(REG_INDEX, 0);
+	writeb(2, 1);
+	writeb(2, 1);
+	command(0x0d);
+	ack();
+	current_clock = data_clock;
+	data_clock->tick(data_clock->data);
+	assert(audio.count == 2352);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 0); /* XA isn't a data IRQ. */
+	(void)psx_cd_audio_pop(&audio);
+	sample = psx_cd_audio_pop(&audio);
+	assert(sample.left == 28672 && sample.right == 8192);
+
+	audio_fixture = 2;
+	command(0x03);
+	ack();
+	current_clock = data_clock;
+	data_clock->tick(data_clock->data);
+	data_clock->tick(data_clock->data);
+	assert(audio.count == 588);
+	sample = psx_cd_audio_pop(&audio);
+	assert(sample.left == 0x1234 && sample.right == -8192);
+}
+
 int main(void)
 {
 	struct resource resources[] = {
@@ -153,7 +237,8 @@ int main(void)
 	};
 	struct controller_instance instance = {
 		.resources = resources,
-		.num_resources = 4
+		.num_resources = 4,
+		.mach_data = &audio
 	};
 	struct list_link *link = controllers;
 	struct controller *controller = list_get_next(&link);
@@ -175,6 +260,7 @@ int main(void)
 	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
 	ack();
 	test_sector_fifo();
+	test_xa_and_cdda();
 	controller->deinit(&instance);
 	return 0;
 }

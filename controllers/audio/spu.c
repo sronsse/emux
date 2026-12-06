@@ -1,8 +1,11 @@
 #include <string.h>
+#include <audio.h>
 #include <bitops.h>
 #include <clock.h>
 #include <controller.h>
+#include <cpu.h>
 #include <memory.h>
+#include <psx_audio.h>
 
 #define VOICE_VOLUME_LEFT(n)			(0x0000 + (n * 0x10))
 #define VOICE_VOLUME_RIGHT(n)			(0x0002 + (n * 0x10))
@@ -11,6 +14,11 @@
 #define VOICE_ADSR_LO(n)			(0x0008 + (n * 0x10))
 #define VOICE_ADSR_HI(n)			(0x000A + (n * 0x10))
 #define VOICE_ADSR_CURRENT_VOLUME(n)		(0x000C + (n * 0x10))
+#define VOICE_REPEAT_ADDR(n) (0x000E + (n * 0x10))
+#define VOICE_END_LO 0x019C
+#define VOICE_END_HI 0x019E
+#define SPU_IRQ_ADDR 0x01A4
+#define SPU_BLOCK_SAMPLES 28
 #define MAIN_VOLUME_LEFT			0x0180
 #define MAIN_VOLUME_RIGHT			0x0182
 #define REVERB_OUTPUT_VOLUME_LEFT		0x0184
@@ -150,7 +158,7 @@ union cnt {
 		uint16_t reverb_master_en:1;
 		uint16_t noise_freq_step:2;
 		uint16_t noise_freq_shift:4;
-		uint16_t mute:1;
+		uint16_t unmute:1;
 		uint16_t enable:1;
 	};
 };
@@ -188,7 +196,37 @@ struct fifo {
 	int num;
 };
 
+enum spu_phase {
+	SPU_OFF, SPU_ATTACK, SPU_DECAY, SPU_SUSTAIN, SPU_RELEASE
+};
+
+struct spu_voice {
+	enum spu_phase phase;
+	uint32_t block_addr;
+	unsigned int position;
+	unsigned int env_counter;
+	int16_t decoded[SPU_BLOCK_SAMPLES];
+	int16_t hist1, hist2, last;
+	uint8_t flags;
+	bool need_block;
+};
+
+struct spu_gain {
+	int level;
+	unsigned int counter;
+};
+
 struct spu {
+	struct spu_voice voices[NUM_VOICES];
+	struct spu_gain voice_gain[NUM_VOICES][2];
+	struct spu_gain main_gain[2];
+	struct psx_cd_audio *cd_audio;
+	struct clock clock;
+	uint16_t voice_repeat_addr[NUM_VOICES];
+	uint32_t key_on, key_off, end_flags;
+	uint16_t irq_addr, noise;
+	unsigned int noise_counter, capture_pos;
+	int irq;
 	union volume voice_vol_left[NUM_VOICES];
 	union volume voice_vol_right[NUM_VOICES];
 	uint16_t voice_adpcm_sample_rate[NUM_VOICES];
@@ -225,13 +263,16 @@ static uint16_t spu_readw(struct spu *spu, address_t address);
 static void spu_writew(struct spu *spu, uint16_t w, address_t address);
 static uint32_t spu_dma_readl(struct spu *spu);
 static void spu_dma_writel(struct spu *spu, uint32_t l);
-static void spu_writew(struct spu *spu, uint16_t w, address_t address);
+static uint32_t spu_readl(struct spu *spu, address_t address);
+static void spu_writel(struct spu *spu, uint32_t l, address_t address);
 static void spu_fifo_enqueue(struct spu *spu, uint16_t data);
 static bool spu_fifo_dequeue(struct spu *spu, uint16_t *data, int size);
 
 static struct mops spu_mops = {
 	.readw = (readw_t)spu_readw,
-	.writew = (writew_t)spu_writew
+	.readl = (readl_t)spu_readl,
+	.writew = (writew_t)spu_writew,
+	.writel = (writel_t)spu_writel
 };
 
 static struct dma_ops spu_dma_ops = {
@@ -239,13 +280,307 @@ static struct dma_ops spu_dma_ops = {
 	.writel = (dma_writel_t)spu_dma_writel
 };
 
+static void spu_irq_check(struct spu *spu, uint32_t addr)
+{
+	if (spu->cnt.irq_en && !spu->stat.irq &&
+		(addr >> 3) == spu->irq_addr) {
+		spu->stat.irq = 1;
+		cpu_interrupt(spu->irq);
+	}
+}
+
+static void spu_capture(struct spu *spu, unsigned int base, int16_t value)
+{
+	unsigned int addr = base + 2 * spu->capture_pos;
+
+	spu->ram[addr] = (uint16_t)value;
+	spu->ram[addr + 1] = (uint16_t)value >> 8;
+	spu_irq_check(spu, addr);
+}
+
+static void spu_decode_block(struct spu *spu, unsigned int index)
+{
+	static const int pos[] = {0, 60, 115, 98, 122};
+	static const int neg[] = {0, 0, -52, -55, -60};
+	struct spu_voice *v = &spu->voices[index];
+	uint32_t addr = v->block_addr & (SPU_RAM_SIZE - 1);
+	unsigned int filter = (spu->ram[addr] >> 4) & 7;
+	unsigned int shift = spu->ram[addr] & 15;
+	int i;
+
+	if (filter > 4)
+		filter = 0;
+	if (shift > 12)
+		shift = 9;
+
+	v->flags = spu->ram[(addr + 1) & (SPU_RAM_SIZE - 1)];
+	if (v->flags & 4)
+		spu->voice_repeat_addr[index] = addr >> 3;
+	spu_irq_check(spu, addr);
+	spu_irq_check(spu, (addr + 8) & (SPU_RAM_SIZE - 1));
+
+	for (i = 0; i < SPU_BLOCK_SAMPLES; i++) {
+		int packed = spu->ram[(addr + 2 + i / 2) & (SPU_RAM_SIZE - 1)];
+		int nibble = (packed >> ((i & 1) * 4)) & 15;
+		int sample = ((nibble < 8 ? nibble : nibble - 16) * 4096) >> shift;
+
+		sample += (v->hist1 * pos[filter] + v->hist2 * neg[filter] + 32) >> 6;
+		v->hist2 = v->hist1;
+		v->hist1 = psx_audio_clamp(sample);
+		v->decoded[i] = v->hist1;
+	}
+}
+
+static void spu_key_on(struct spu *spu, unsigned int index)
+{
+	struct spu_voice *v = &spu->voices[index];
+
+	memset(v, 0, sizeof(*v));
+	v->block_addr = (uint32_t)spu->voice_adpcm_start_addr[index] << 3;
+	v->phase = SPU_ATTACK;
+	v->need_block = true;
+	spu->voice_adsr_current_vol[index] = 0;
+	spu->end_flags &= ~(1u << index);
+}
+
+static int spu_envelope_clock(int level, unsigned int *counter,
+	unsigned int shift, unsigned int step, bool down, bool exp)
+{
+	int delta = down ? (int)step - 8 : 7 - (int)step;
+	unsigned int increment = 0x8000u;
+
+	if (shift <= 11)
+		delta *= 1 << (11 - shift);
+	else
+		increment >>= shift - 11;
+
+	if (exp && down)
+		delta = (delta * level) >> 15;
+	else if (exp && level > 0x6000) {
+		if (shift <= 10)
+			delta >>= 2;
+		if (shift >= 10)
+			increment >>= 2;
+	}
+
+	if (!increment && !(shift == 31 && step == 3))
+		increment = 1;
+
+	*counter += increment;
+	if (*counter < 0x8000)
+		return level;
+
+	*counter = 0;
+	level += delta;
+	if (level < 0)
+		return 0;
+	return level > 0x7fff ? 0x7fff : level;
+}
+
+static void spu_clock_adsr(struct spu *spu, unsigned int index)
+{
+	struct spu_voice *v = &spu->voices[index];
+	union voice_adsr *a = &spu->voice_adsr[index];
+	int level = spu->voice_adsr_current_vol[index];
+	enum spu_phase next = v->phase;
+
+	switch (v->phase) {
+	case SPU_ATTACK:
+		level = spu_envelope_clock(level, &v->env_counter,
+			a->attack_shift, a->attack_step, false, a->attack_mode);
+		if (level == 0x7fff)
+			next = SPU_DECAY;
+		break;
+	case SPU_DECAY:
+		level = spu_envelope_clock(level, &v->env_counter,
+			a->decay_shift, 0, true, true);
+		if (level <= (int)(a->sustain_level + 1) * 0x800)
+			next = SPU_SUSTAIN;
+		break;
+	case SPU_SUSTAIN:
+		level = spu_envelope_clock(level, &v->env_counter,
+			a->sustain_shift, a->sustain_step,
+			a->sustain_dir, a->sustain_mode);
+		break;
+	case SPU_RELEASE:
+		if (a->release_shift != 31)
+			level = spu_envelope_clock(level, &v->env_counter,
+				a->release_shift, 0, true, a->release_mode);
+		if (!level)
+			next = SPU_OFF;
+		break;
+	case SPU_OFF:
+		break;
+	}
+	if (next != v->phase) {
+		v->phase = next;
+		v->env_counter = 0;
+	}
+	spu->voice_adsr_current_vol[index] = level;
+}
+
+static int spu_volume(union volume reg, struct spu_gain *gain)
+{
+	unsigned int w = reg.raw;
+
+	if (!(w & 0x8000)) {
+		int value = w & 0x7fff;
+		gain->level = (value & 0x4000 ? value - 0x8000 : value) * 2;
+		gain->counter = 0;
+	} else {
+		bool negative = (w & 0x1000) != 0;
+		int level = gain->level;
+
+		if (level < 0)
+			level = level == -32768 ? 32767 : -level;
+		gain->level = spu_envelope_clock(level, &gain->counter,
+			(w >> 2) & 31, w & 3, (w & 0x2000) != 0,
+			(w & 0x4000) != 0);
+		if (negative)
+			gain->level = -gain->level;
+	}
+	return gain->level;
+}
+
+static int spu_voice_sample(struct spu *spu, unsigned int index, int previous)
+{
+	struct spu_voice *v = &spu->voices[index];
+	unsigned int sample, frac, pitch;
+	int lo, hi, out;
+
+	if (v->phase == SPU_OFF)
+		return 0;
+	if (v->need_block) {
+		spu_decode_block(spu, index);
+		v->need_block = false;
+	}
+
+	sample = v->position >> 12;
+	frac = v->position & 0xfff;
+	/* Linear interpolation between already decoded samples. The original
+	 * four-tap Gaussian filter is not yet modeled.
+	 */
+	lo = sample ? v->decoded[sample - 1] : v->last;
+	hi = v->decoded[sample];
+	out = lo + (((hi - lo) * (int)frac) >> 12);
+	if (spu->voice_noise_mode_en.raw & (1u << index))
+		out = (int16_t)spu->noise;
+
+	out = (out * spu->voice_adsr_current_vol[index]) >> 15;
+	spu_clock_adsr(spu, index);
+	pitch = spu->voice_adpcm_sample_rate[index] & 0x3fff;
+	if (index && (spu->voice_pitch_mode_en.raw & (1u << index))) {
+		pitch = (pitch * (unsigned int)(previous + 0x8000)) >> 15;
+		if (pitch > 0x3fff)
+			pitch = 0x3fff;
+	}
+	v->position += pitch;
+
+	if (v->position >= (SPU_BLOCK_SAMPLES << 12)) {
+		v->position -= SPU_BLOCK_SAMPLES << 12;
+		v->block_addr = (v->block_addr + 16) & (SPU_RAM_SIZE - 1);
+		v->last = v->decoded[SPU_BLOCK_SAMPLES - 1];
+		v->need_block = true;
+		if (v->flags & 1) {
+			spu->end_flags |= 1u << index;
+			v->block_addr = (uint32_t)spu->voice_repeat_addr[index] << 3;
+			if (!(v->flags & 2) &&
+				!(spu->voice_noise_mode_en.raw & (1u << index))) {
+				v->phase = SPU_OFF;
+				spu->voice_adsr_current_vol[index] = 0;
+			}
+		}
+	}
+	return out;
+}
+
+static void spu_tick(struct spu *spu)
+{
+	struct psx_audio_frame cd = psx_cd_audio_pop(spu->cd_audio);
+	int16_t pcm[2];
+	int left = 0, right = 0;
+	int voice1 = 0, voice3 = 0;
+	int sample = 0;
+	unsigned int i, keys;
+	unsigned int noise_limit = 0x20000u >> spu->cnt.noise_freq_shift;
+
+	/* The noise generator is shared by all noise-enabled voices. */
+	spu->noise_counter += 4 + spu->cnt.noise_freq_step;
+	if (spu->noise_counter >= noise_limit) {
+		unsigned int n = spu->noise;
+		spu->noise_counter %= noise_limit;
+		spu->noise = (n << 1) | (1 ^ ((n >> 15 ^ n >> 12 ^
+			n >> 11 ^ n >> 10) & 1));
+	}
+
+	if (spu->cnt.enable) {
+		keys = spu->key_off;
+		while (keys) {
+			i = __builtin_ctz(keys);
+			keys &= keys - 1;
+			if (spu->voices[i].phase != SPU_OFF) {
+				spu->voices[i].phase = SPU_RELEASE;
+				spu->voices[i].env_counter = 0;
+			}
+		}
+		keys = spu->key_on;
+		while (keys) {
+			i = __builtin_ctz(keys);
+			keys &= keys - 1;
+			spu_key_on(spu, i);
+		}
+
+		for (i = 0; i < NUM_VOICES; i++) {
+			int vl = spu_volume(spu->voice_vol_left[i], &spu->voice_gain[i][0]);
+			int vr = spu_volume(spu->voice_vol_right[i], &spu->voice_gain[i][1]);
+
+			sample = spu_voice_sample(spu, i, sample);
+			left += (sample * vl) >> 15;
+			right += (sample * vr) >> 15;
+			if (i == 1)
+				voice1 = sample;
+			if (i == 3)
+				voice3 = sample;
+		}
+	}
+	spu->key_on = 0;
+	spu->key_off = 0;
+
+	if (!spu->cnt.unmute)
+		left = right = 0;
+	if (spu->cnt.cd_audio_en) {
+		left += (cd.left * spu->cd_audio_input_vol_left) >> 15;
+		right += (cd.right * spu->cd_audio_input_vol_right) >> 15;
+	}
+
+	pcm[0] = psx_audio_clamp((psx_audio_clamp(left) *
+		spu_volume(spu->main_vol_left, &spu->main_gain[0])) >> 15);
+	pcm[1] = psx_audio_clamp((psx_audio_clamp(right) *
+		spu_volume(spu->main_vol_right, &spu->main_gain[1])) >> 15);
+	audio_enqueue(pcm, 1);
+
+	spu_capture(spu, 0x000, cd.left);
+	spu_capture(spu, 0x400, cd.right);
+	spu_capture(spu, 0x800, voice1);
+	spu_capture(spu, 0xc00, voice3);
+	spu->capture_pos = (spu->capture_pos + 1) & 0x1ff;
+	spu->stat.writing_to_second_half = (spu->capture_pos & 0x100) != 0;
+	clock_consume(768);
+}
+
 uint16_t spu_readw(struct spu *spu, address_t address)
 {
 	uint16_t w;
 	int voice;
 
+	if (address < MAIN_VOLUME_LEFT && (address & 15) == 14)
+		return spu->voice_repeat_addr[address / 16];
+
 	/* Handle register read */
 	switch (address) {
+	case VOICE_END_LO: return spu->end_flags;
+	case VOICE_END_HI: return spu->end_flags >> 16;
+	case SPU_IRQ_ADDR: return spu->irq_addr;
 	case VOICE_VOLUME_LEFT(0):
 	case VOICE_VOLUME_LEFT(1):
 	case VOICE_VOLUME_LEFT(2):
@@ -530,11 +865,13 @@ uint16_t spu_readw(struct spu *spu, address_t address)
 
 void spu_writew(struct spu *spu, uint16_t w, address_t address)
 {
-	uint32_t l = 0;
 	bool rreq;
 	bool wreq;
 	int voice;
-	int i;
+	if (address < MAIN_VOLUME_LEFT && (address & 15) == 14) {
+		spu->voice_repeat_addr[address / 16] = w;
+		return;
+	}
 
 	/* Handle register write */
 	switch (address) {
@@ -732,7 +1069,7 @@ void spu_writew(struct spu *spu, uint16_t w, address_t address)
 	case VOICE_ADSR_CURRENT_VOLUME(23):
 		/* Get voice from address and write its current ADSR volume */
 		voice = VOICE_ADSR_CURRENT_VOLUME_INDEX(address);
-		spu->voice_adsr_current_vol[voice] = w;
+		spu->voice_adsr_current_vol[voice] = w & 0x7fff;
 		break;
 	case MAIN_VOLUME_LEFT:
 		/* Write main volume left register */
@@ -752,29 +1089,19 @@ void spu_writew(struct spu *spu, uint16_t w, address_t address)
 		break;
 	case VOICE_KEY_ON_LO:
 	case VOICE_KEY_ON_HI:
-		/* Recompose value appropriately based on address */
-		bitops_setl(&l,
-			(address == VOICE_KEY_ON_LO) ? 0 : 16,
-			16,
-			w);
-
-		/* Handle each voice key on event */
-		for (i = 0; i < NUM_VOICES; i++)
-			if (l & (1 << i))
-				LOG_D("Voice %u key on\n", i);
+		spu->key_on |= ((uint32_t)w <<
+			(address == VOICE_KEY_ON_LO ? 0 : 16)) & 0xffffff;
 		break;
 	case VOICE_KEY_OFF_LO:
 	case VOICE_KEY_OFF_HI:
-		/* Recompose value appropriately based on address */
-		bitops_setl(&l,
-			(address == VOICE_KEY_OFF_LO) ? 0 : 16,
-			16,
-			w);
-
-		/* Handle each voice key off event */
-		for (i = 0; i < NUM_VOICES; i++)
-			if (l & (1 << i))
-				LOG_D("Voice %u key off\n", i);
+		spu->key_off |= ((uint32_t)w <<
+			(address == VOICE_KEY_OFF_LO ? 0 : 16)) & 0xffffff;
+		break;
+	case SPU_IRQ_ADDR:
+		spu->irq_addr = w;
+		break;
+	case VOICE_END_LO:
+	case VOICE_END_HI:
 		break;
 	case VOICE_PITCH_MODE_ENABLE_LO:
 		/* Write voice pitch mode enable register (low) */
@@ -820,6 +1147,8 @@ void spu_writew(struct spu *spu, uint16_t w, address_t address)
 	case SPUCNT:
 		/* Write control register */
 		spu->cnt.raw = w;
+		if (!spu->cnt.irq_en)
+			spu->stat.irq = 0;
 
 		/* Apply bits 0-5 to SPUSTAT */
 		spu->stat.cd_audio_en = spu->cnt.cd_audio_en;
@@ -865,6 +1194,28 @@ void spu_writew(struct spu *spu, uint16_t w, address_t address)
 	}
 }
 
+uint32_t spu_readl(struct spu *spu, address_t address)
+{
+	uint32_t low = spu_readw(spu, address);
+
+	return low | ((uint32_t)spu_readw(spu, address + 2) << 16);
+}
+
+void spu_writel(struct spu *spu, uint32_t l, address_t address)
+{
+	spu_writew(spu, l, address);
+	spu_writew(spu, l >> 16, address + 2);
+}
+
+static uint32_t spu_transfer_addr(struct spu *spu)
+{
+	uint32_t addr = spu->cur_snd_ram_data_addr;
+
+	spu_irq_check(spu, addr);
+	spu->cur_snd_ram_data_addr = (addr + 1) & (SPU_RAM_SIZE - 1);
+	return addr;
+}
+
 uint32_t spu_dma_readl(struct spu *spu)
 {
 	uint32_t l;
@@ -877,10 +1228,10 @@ uint32_t spu_dma_readl(struct spu *spu)
 		return 0;
 
 	/* Read 4 bytes from SPU RAM and return combined value */
-	l = spu->ram[spu->cur_snd_ram_data_addr++];
-	l |= spu->ram[spu->cur_snd_ram_data_addr++] << 8;
-	l |= spu->ram[spu->cur_snd_ram_data_addr++] << 16;
-	l |= spu->ram[spu->cur_snd_ram_data_addr++] << 24;
+	l = spu->ram[spu_transfer_addr(spu)];
+	l |= (uint32_t)spu->ram[spu_transfer_addr(spu)] << 8;
+	l |= (uint32_t)spu->ram[spu_transfer_addr(spu)] << 16;
+	l |= (uint32_t)spu->ram[spu_transfer_addr(spu)] << 24;
 	return l;
 }
 
@@ -966,8 +1317,8 @@ void spu_fifo_enqueue(struct spu *spu, uint16_t data)
 
 		/* Transfer words to SPU RAM, increasing transfer address */
 		for (i = 0; i < num; i++) {
-			spu->ram[spu->cur_snd_ram_data_addr++] = w & 0xFF;
-			spu->ram[spu->cur_snd_ram_data_addr++] = w >> 8;
+			spu->ram[spu_transfer_addr(spu)] = w & 0xFF;
+			spu->ram[spu_transfer_addr(spu)] = w >> 8;
 		}
 	}
 }
@@ -997,10 +1348,25 @@ bool spu_init(struct controller_instance *instance)
 {
 	struct spu *spu;
 	struct resource *res;
+	struct audio_specs specs = {PSX_AUDIO_RATE, AUDIO_FORMAT_S16, 2};
+
+	if (!audio_init(&specs))
+		return false;
 
 	/* Allocate SPU structure */
 	instance->priv_data = calloc(1, sizeof(struct spu));
 	spu = instance->priv_data;
+
+	spu->cd_audio = instance->mach_data;
+	res = resource_get("irq", RESOURCE_IRQ, instance->resources,
+		instance->num_resources);
+	spu->irq = res->data.irq;
+	res = resource_get("clk", RESOURCE_CLK, instance->resources,
+		instance->num_resources);
+	spu->clock.rate = res->data.clk;
+	spu->clock.tick = (clock_tick_t)spu_tick;
+	spu->clock.data = spu;
+	clock_add(&spu->clock);
 
 	/* Add SPU memory region */
 	res = resource_get("mem",
@@ -1029,6 +1395,18 @@ void spu_reset(struct controller_instance *instance)
 {
 	struct spu *spu = instance->priv_data;
 	int i;
+
+	memset(spu->voices, 0, sizeof(spu->voices));
+	memset(spu->voice_gain, 0, sizeof(spu->voice_gain));
+	memset(spu->main_gain, 0, sizeof(spu->main_gain));
+	memset(spu->voice_repeat_addr, 0, sizeof(spu->voice_repeat_addr));
+	spu->key_on = spu->key_off = 0;
+	spu->end_flags = 0xffffff;
+	spu->irq_addr = 0;
+	spu->capture_pos = 0;
+	spu->noise_counter = 0;
+	spu->noise = 1;
+	spu->clock.enabled = true;
 
 	/* Reset voice registers */
 	for (i = 0; i < NUM_VOICES; i++) {
@@ -1066,6 +1444,7 @@ void spu_reset(struct controller_instance *instance)
 
 void spu_deinit(struct controller_instance *instance)
 {
+	audio_deinit();
 	free(instance->priv_data);
 }
 

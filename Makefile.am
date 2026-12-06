@@ -174,7 +174,12 @@ if CONFIG_CONTROLLER_AUDIO_SN76489
 emux_SOURCES += controllers/audio/sn76489.c
 endif
 if CONFIG_CONTROLLER_AUDIO_SPU
-emux_SOURCES += controllers/audio/spu.c
+emux_SOURCES += controllers/audio/spu.c include/psx_audio.h
+check_PROGRAMS += test-psx-spu
+TESTS += test-psx-spu
+test_psx_spu_SOURCES = tests/psx_spu.c controllers/audio/spu.c \
+	main/clock.c main/memory.c main/resource.c
+test_psx_spu_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_CDROM_PSX
 emux_SOURCES += controllers/cdrom/psx_cdrom.c

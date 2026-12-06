@@ -29,7 +29,7 @@ static void sdl_deinit(struct audio_frontend *fe);
 bool sdl_init(struct audio_frontend *fe, int sampling_rate)
 {
 	struct audio_data *audio_data;
-	SDL_AudioSpec desired;
+	SDL_AudioSpec desired = {0};
 	int samples;
 
 	/* Initialize audio sub-system */
@@ -98,8 +98,11 @@ void sdl_enqueue(struct audio_frontend *fe, int16_t left, int16_t right)
 	SDL_LockAudio();
 
 	/* Handle overrun */
-	if (data->count == data->buffer_size)
-		LOG_D("Audio overrun!\n");
+	if (data->count == data->buffer_size) {
+		data->tail = (data->tail + 2 * sizeof(int16_t)) %
+			data->buffer_size;
+		data->count -= 2 * sizeof(int16_t);
+	}
 
 	/* Copy data */
 	buffer[data->head / sizeof(int16_t)] = left;
@@ -123,8 +126,7 @@ void sdl_dequeue(struct audio_data *data, void *buffer, int len)
 	int len1 = len;
 	int len2 = 0;
 
-	/* Lock access */
-	SDL_LockAudio();
+	/* SDL already serializes this callback against the producer lock. */
 
 	/* Empty buffer first */
 	SDL_memset(buffer, 0, len);
@@ -150,8 +152,6 @@ void sdl_dequeue(struct audio_data *data, void *buffer, int len)
 	data->tail = (data->tail + len) % data->buffer_size;
 	data->count -= len;
 
-	/* Unlock access */
-	SDL_UnlockAudio();
 }
 
 void sdl_start(struct audio_frontend *UNUSED(fe))
@@ -167,9 +167,9 @@ void sdl_stop(struct audio_frontend *UNUSED(fe))
 void sdl_deinit(struct audio_frontend *fe)
 {
 	struct audio_data *audio_data = fe->priv_data;
+	SDL_CloseAudio();
 	free(audio_data->buffer);
 	free(audio_data);
-	SDL_CloseAudio();
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
