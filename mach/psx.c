@@ -83,9 +83,15 @@ static void psx_deinit(struct machine *machine);
 static char *bios_path = "scph5501.bin";
 PARAM(bios_path, string, "bios", "psx", "PSX BIOS path")
 
-/* RAM area */
-static struct resource ram_area =
-	MEM("ram", CPU_BUS_ID, RAM_START, RAM_END);
+/* The 2 MiB RAM is mirrored throughout the first 8 MiB. */
+static struct resource ram_mirrors[] = {
+	MEM("ram", CPU_BUS_ID, 0x00200000, 0x003FFFFF),
+	MEM("ram", CPU_BUS_ID, 0x00400000, 0x005FFFFF),
+	MEM("ram", CPU_BUS_ID, 0x00600000, 0x007FFFFF)
+};
+
+static struct resource ram_area = MEMX("ram", CPU_BUS_ID, RAM_START,
+	RAM_END, ram_mirrors, ARRAY_SIZE(ram_mirrors));
 
 /* BIOS area */
 static struct resource bios_area =
