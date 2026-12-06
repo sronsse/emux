@@ -174,12 +174,17 @@ if CONFIG_CONTROLLER_AUDIO_SN76489
 emux_SOURCES += controllers/audio/sn76489.c
 endif
 if CONFIG_CONTROLLER_AUDIO_SPU
-emux_SOURCES += controllers/audio/spu.c include/psx_audio.h
-check_PROGRAMS += test-psx-spu
-TESTS += test-psx-spu
+emux_SOURCES += controllers/audio/spu.c include/psx_audio.h \
+	controllers/audio/spu_reverb.c controllers/audio/spu_reverb.h \
+	controllers/audio/spu_gauss.h
+check_PROGRAMS += test-psx-spu test-psx-reverb
+TESTS += test-psx-spu test-psx-reverb
 test_psx_spu_SOURCES = tests/psx_spu.c controllers/audio/spu.c \
+	controllers/audio/spu_reverb.c \
 	main/clock.c main/memory.c main/resource.c
 test_psx_spu_CPPFLAGS = -I$(srcdir)/include
+test_psx_reverb_SOURCES = tests/psx_reverb.c controllers/audio/spu_reverb.c
+test_psx_reverb_CPPFLAGS = -I$(srcdir)/include -I$(srcdir)/controllers/audio
 endif
 if CONFIG_CONTROLLER_CDROM_PSX
 emux_SOURCES += controllers/cdrom/psx_cdrom.c

@@ -72,6 +72,13 @@ int main(void)
 	controller->reset(&instance);
 	clock_reset();
 
+	memory_writel(0, 0xfedc4321, 0x1c0);
+	memory_writew(0, 0xbeef, 0x1fe);
+	assert(memory_readl(0, 0x1c0) == 0xfedc4321);
+	assert(memory_readw(0, 0x1fe) == 0xbeef);
+	memory_writel(0, 0, 0x1c0);
+	memory_writew(0, 0, 0x1fe);
+
 	/* Manual upload of one looping BRR block at SPU RAM 0x1000.
 	 * Filter/shift 0 and all nibbles 7 give a positive constant.
 	 */
@@ -91,11 +98,11 @@ int main(void)
 	memory_writew(0, 0xc040, 0x1aa);
 	memory_writew(0, 1, 0x188);
 	tick(10);
-	assert(frames == 10 && output.left >= 14300 && output.left < 14400 && output.right == 0);
+	assert(frames == 10 && output.left == 14276 && output.right == 0);
 	assert(irqs == 1 && (memory_readw(0, 0x1ae) & 0x40));
 	assert(!(memory_readw(0, 0x19c) & 1));
 	tick(20);
-	assert((memory_readw(0, 0x19c) & 1) && output.left >= 14300 && output.left < 14400);
+	assert((memory_readw(0, 0x19c) & 1) && output.left == 14276);
 	assert(memory_readw(0, 0x00e) == 0x200);
 
 	/* Release stops the voice and clearing IRQ enable clears its latch. */
