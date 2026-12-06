@@ -19,10 +19,6 @@
 
 struct list_link *controllers;
 struct clock *current_clock;
-struct region **regions;
-int num_regions;
-struct dma_channel **dma_channels;
-int num_dma_channels;
 
 static unsigned int irq_count;
 static bool halted;
@@ -51,11 +47,6 @@ void cpu_interrupt(int irq)
 void cpu_halt(bool halt)
 {
 	halted = halt;
-}
-
-void memory_region_add(struct region *region)
-{
-	regs = region;
 }
 
 static uint32_t readl(unsigned int reg)
@@ -102,6 +93,7 @@ int main(void)
 	struct controller *controller = list_get_next(&link);
 
 	assert(controller && controller->init(&instance));
+	regs = regions[0];
 	controller->reset(&instance);
 
 	writel(DPCR, (8u << (3 * 4)) | (8u << (4 * 4)));
@@ -129,6 +121,7 @@ int main(void)
 	assert(irq_count == 2);
 	assert(regs->mops->readw(regs->data, DICR + 2) == 0x8090);
 	assert(readl(0x78) == 0);
+	memory_region_remove_all();
 	controller->deinit(&instance);
 	return 0;
 }

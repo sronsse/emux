@@ -16,45 +16,55 @@ struct event {
 
 static struct list_link *events;
 
-void event_fire(char *name)
+static struct event *event_find(char *name)
 {
-	struct list_link *link;
+	struct list_link *link = events;
 	struct event *event;
-	struct listener *listener;
 
-	/* Parse events and find match if any */
-	link = events;
 	while ((event = list_get_next(&link)))
 		if (!strcmp(event->name, name))
 			break;
 
-	/* Call all listeners if event was found */
-	if (event) {
-		link = event->listeners;
-		while ((listener = list_get_next(&link)))
-			listener->cb(listener->data);
-	}
+	return event;
 }
 
-void event_add(char *name, event_callback_t cb, event_data_t *data)
+void event_emit(struct event *event)
 {
 	struct list_link *link;
-	struct event *event;
 	struct listener *listener;
 
-	/* Try finding matching event in event list */
-	link = events;
-	while ((event = list_get_next(&link)))
-		if (!strcmp(event->name, name))
-			break;
+	if (!event)
+		return;
 
-	/* Create new event if needed */
+	link = event->listeners;
+	while ((listener = list_get_next(&link)))
+		listener->cb(listener->data);
+}
+
+void event_fire(char *name)
+{
+	event_emit(event_find(name));
+}
+
+struct event *event_resolve(char *name)
+{
+	struct event *event = event_find(name);
+
 	if (!event) {
 		event = malloc(sizeof(struct event));
 		event->name = name;
 		event->listeners = NULL;
 		list_insert(&events, event);
 	}
+
+	return event;
+}
+
+void event_add(char *name, event_callback_t cb, event_data_t *data)
+{
+	struct list_link *link;
+	struct event *event = event_resolve(name);
+	struct listener *listener;
 
 	/* Parse event listeners */
 	link = event->listeners;
@@ -109,8 +119,8 @@ void event_remove(char *name, event_callback_t cb)
 	}
 
 	/* Free listener and remove it from list */
-	free(listener);
 	list_remove(&event->listeners, listener);
+	free(listener);
 	LOG_D("Unregistered %p listener from event \"%s\".\n", cb, name);
 }
 

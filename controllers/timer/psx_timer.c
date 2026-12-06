@@ -48,6 +48,7 @@ union regs {
 
 struct instance {
 	union regs regs;
+	uint64_t anchor;
 	bool running;
 	bool interrupt;
 	int step;
@@ -58,6 +59,7 @@ struct timer {
 	struct instance instances[NUM_TIMERS];
 	struct region region;
 	struct clock clock;
+	unsigned int lazy_mask;
 };
 
 static bool timer_init(struct controller_instance *instance);
@@ -67,7 +69,7 @@ static uint16_t timer_readw(struct timer *timer, address_t a);
 static void timer_writew(struct timer *timer, uint16_t w, address_t a);
 static uint32_t timer_readl(struct timer *timer, address_t a);
 static void timer_writel(struct timer *timer, uint32_t l, address_t a);
-static void instance_tick(struct instance *instance);
+static inline void instance_tick(struct instance *instance);
 static void dot_clk_event(struct timer *timer);
 static void hblank_start_event(struct timer *timer);
 static void hblank_end_event(struct timer *timer);
@@ -80,6 +82,75 @@ static struct mops timer_mops = {
 	.readl = (readl_t)timer_readl,
 	.writel = (writel_t)timer_writel
 };
+
+static void timer_sync_counter(struct timer *timer, int index)
+{
+	struct instance *instance = &timer->instances[index];
+	struct counter_mode *mode = &instance->regs.counter_mode;
+	unsigned int value = instance->regs.counter_value.val;
+	unsigned int target = instance->regs.counter_target.val;
+	unsigned int limit = mode->reset_counter ? target + 1 : 0x10000;
+	unsigned int distance;
+	uint64_t now;
+	uint64_t ticks;
+
+	if (!(timer->lazy_mask & (1u << index)))
+		return;
+
+	now = clock_periodic_ticks(&timer->clock);
+	ticks = now - instance->anchor;
+	instance->anchor = now;
+	if (!ticks)
+		return;
+
+	/* A direct counter write can begin above the reset target. Let it
+	 * wrap naturally once before using the smaller repeating range.
+	 */
+	if (value >= limit) {
+		distance = 0x10000 - value;
+		if (distance > 1 && ticks >= distance - 1)
+			mode->reached_ffff = 1;
+		if (ticks < distance) {
+			instance->regs.counter_value.val = value + ticks;
+			return;
+		}
+		ticks -= distance;
+		value = 0;
+		if (!target)
+			mode->reached_target = 1;
+	}
+
+	distance = (target + limit - value) % limit;
+	if (ticks >= (distance ? distance : limit))
+		mode->reached_target = 1;
+
+	if (limit == 0x10000) {
+		distance = (0xffff + limit - value) & 0xffff;
+		if (ticks >= (distance ? distance : limit))
+			mode->reached_ffff = 1;
+	}
+
+	instance->regs.counter_value.val = (value + ticks % limit) % limit;
+}
+
+static void timer_update_schedule(struct timer *timer, int index)
+{
+	struct instance *instance = &timer->instances[index];
+	struct counter_mode *mode = &instance->regs.counter_mode;
+	unsigned int external_mask = index == 2 ? 2 : 1;
+
+	/* Free-running, undivided system counters with no IRQ only need to
+	 * materialize their count and latched flags at register accesses.
+	 */
+	if (!mode->sync_enable && !mode->irq_counter_eq_target &&
+		!mode->irq_counter_eq_ffff && !(mode->clock_src & external_mask)) {
+		instance->anchor = clock_periodic_ticks(&timer->clock);
+		timer->lazy_mask |= 1u << index;
+	} else
+		timer->lazy_mask &= ~(1u << index);
+
+	timer->clock.enabled = timer->lazy_mask != ((1u << NUM_TIMERS) - 1);
+}
 
 uint16_t timer_readw(struct timer *timer, address_t a)
 {
@@ -104,7 +175,8 @@ uint32_t timer_readl(struct timer *timer, address_t a)
 	index = a / sizeof(union regs);
 	reg = (a % sizeof(union regs)) / sizeof(uint32_t);
 
-	/* Get corresponding instance */
+	/* Synchronize before observing or changing guest-visible state. */
+	timer_sync_counter(timer, index);
 	instance = &timer->instances[index];
 
 	/* Read register */
@@ -130,7 +202,8 @@ void timer_writel(struct timer *timer, uint32_t l, address_t a)
 	index = a / sizeof(union regs);
 	reg = (a % sizeof(union regs)) / sizeof(uint32_t);
 
-	/* Get corresponding instance */
+	/* Synchronize before observing or changing guest-visible state. */
+	timer_sync_counter(timer, index);
 	instance = &timer->instances[index];
 
 	/* Write corresponding register */
@@ -170,6 +243,7 @@ void timer_writel(struct timer *timer, uint32_t l, address_t a)
 			instance->running = true;
 			break;
 	}
+	timer_update_schedule(timer, index);
 }
 
 void dot_clk_event(struct timer *timer)
@@ -296,7 +370,7 @@ void vblank_end_event(struct timer *timer)
 		}
 }
 
-void instance_tick(struct instance *instance)
+static inline void instance_tick(struct instance *instance)
 {
 	struct counter_value *cv = &instance->regs.counter_value;
 	struct counter_mode *cm = &instance->regs.counter_mode;
@@ -358,50 +432,29 @@ void instance_tick(struct instance *instance)
 
 void timer_tick(struct timer *timer)
 {
-	struct instance *instance;
-	bool tick;
+	struct instance *instance = timer->instances;
 	int clk_src;
-	int i;
 
-	/* Tick enabled timers */
-	for (i = 0; i < NUM_TIMERS; i++) {
-		/* Get corresponding instance */
-		instance = &timer->instances[i];
+	/* For timers 0 and 1, bit 0 selects dot clock/HBLANK vs. system. */
+	if (!(timer->lazy_mask & 1u) && instance[0].running &&
+		!(instance[0].regs.counter_mode.clock_src & 1))
+		instance_tick(&instance[0]);
+	if (!(timer->lazy_mask & 2u) && instance[1].running &&
+		!(instance[1].regs.counter_mode.clock_src & 1))
+		instance_tick(&instance[1]);
 
-		/* Skip timer if not running */
-		if (!instance->running)
-			continue;
-
-		/* Check if instance needs ticking (and handle timer 2 step) */
-		clk_src = instance->regs.counter_mode.clock_src;
-		switch (i) {
-		case 0:
-			/* 0 or 2 = system clock, 1 or 3 = dot clock */
-			tick = ((clk_src == 0) || (clk_src == 2));
-			break;
-		case 1:
-			/* 0 or 2 = system clock, 1 or 3 = HBLANK */
-			tick = ((clk_src == 0) || (clk_src == 2));
-			break;
-		case 2:
-			/* 0 or 1 = system clock, 2 or 3 = system clock / 8 */
-			tick = ((clk_src == 0) || (clk_src == 1));
-			tick |= (instance->step == 0);
-
-			/* Handle step and overflow */
-			if (((clk_src == 2) || (clk_src == 3)) &&
-				(++instance->step == 8))
-				instance->step = 0;
-			break;
+	/* Timer 2 uses the system clock or its divide-by-eight tap. */
+	if (!(timer->lazy_mask & 4u) && instance[2].running) {
+		clk_src = instance[2].regs.counter_mode.clock_src;
+		if (!(clk_src & 2))
+			instance_tick(&instance[2]);
+		else {
+			bool tick = instance[2].step == 0;
+			instance[2].step = (instance[2].step + 1) & 7;
+			if (tick)
+				instance_tick(&instance[2]);
 		}
-
-		/* Tick timer if required */
-		if (tick)
-			instance_tick(instance);
 	}
-
-	/* Consume a single cycle */
-	clock_consume(1);
 }
 
 bool timer_init(struct controller_instance *instance)
@@ -452,7 +505,7 @@ bool timer_init(struct controller_instance *instance)
 	timer->clock.rate = res->data.clk;
 	timer->clock.data = timer;
 	timer->clock.tick = (clock_tick_t)timer_tick;
-	clock_add(&timer->clock);
+	clock_add_periodic(&timer->clock);
 
 	/* Register to GPU events */
 	event_add("dot_clk", (event_callback_t)dot_clk_event, timer);
@@ -475,10 +528,12 @@ void timer_reset(struct controller_instance *instance)
 		timer->instances[i].running = true;
 		timer->instances[i].interrupt = false;
 		timer->instances[i].step = 0;
+		timer->instances[i].anchor = 0;
 	}
 
-	/* Enable clock */
-	timer->clock.enabled = true;
+	/* Reset leaves all three on the undivided system clock, with no IRQ. */
+	timer->lazy_mask = (1u << NUM_TIMERS) - 1;
+	timer->clock.enabled = false;
 }
 
 void timer_deinit(struct controller_instance *instance)

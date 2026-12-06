@@ -213,37 +213,32 @@ void sdl_set_p(struct video_frontend *fe, int x, int y, struct color c)
 	struct sdl_data *data = fe->priv_data;
 	SDL_Surface *screen = data->screen;
 	uint32_t pixel;
-	int bpp = screen->format->BytesPerPixel;
-	uint8_t *p1;
-	uint8_t *p2;
+	uint8_t *row;
+	int scale = data->scale;
 	int i;
 	int j;
 
-	/* Map color */
-	pixel = SDL_MapRGB(screen->format, c.r, c.g, c.b);
+	/* Both surface constructors use our fixed, native RGBA masks. */
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+	pixel = ((uint32_t)c.r << 24) | ((uint32_t)c.g << 16) |
+		((uint32_t)c.b << 8) | AMASK;
+#else
+	pixel = c.r | ((uint32_t)c.g << 8) | ((uint32_t)c.b << 16) | AMASK;
+#endif
+	if (scale == 1) {
+		row = (uint8_t *)screen->pixels + y * screen->pitch +
+			x * sizeof(pixel);
+		memcpy(row, &pixel, sizeof(pixel));
+		return;
+	}
 
-	/* Apply scaling factor to coordinates */
-	x *= data->scale;
-	y *= data->scale;
-
-	/* Set pixel contents */
-	p1 = (uint8_t *)screen->pixels + y * screen->pitch + x * bpp;
-	memcpy(p1, &pixel, bpp);
-
-	/* Write remaining square of pixels depending on scaling factor */
-	for (i = x; i < x + data->scale; i++)
-		for (j = y; j < y + data->scale; j++) {
-			/* Skip source pixel */
-			if ((i == x) && (j == y))
-				continue;
-
-			/* Compute pixel pointer */
-			p2 = (uint8_t *)screen->pixels + j * screen->pitch +
-				i * bpp;
-
-			/* Copy previous pixel contents */
-			memcpy(p2, p1, bpp);
-		}
+	row = (uint8_t *)screen->pixels + y * scale * screen->pitch +
+		x * scale * sizeof(pixel);
+	for (j = 0; j < scale; j++) {
+		for (i = 0; i < scale; i++)
+			memcpy(row + i * sizeof(pixel), &pixel, sizeof(pixel));
+		row += screen->pitch;
+	}
 }
 
 void sdl_deinit(struct video_frontend *fe)

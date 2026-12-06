@@ -514,6 +514,11 @@ struct gpu {
 	uint16_t display_area_dest_x2;
 	uint16_t display_area_dest_y1;
 	uint16_t display_area_dest_y2;
+	int dot_cycles;
+	int dot_reciprocal;
+	int display_cycles;
+	int display_height;
+	bool interlaced_480;
 	bool x_flip;
 	bool y_flip;
 	bool tex_disable;
@@ -527,6 +532,7 @@ struct gpu {
 	struct region region;
 	struct dma_channel dma_channel;
 	struct clock clock;
+	struct event *dot_clock;
 	int vblk_irq;
 	int gpu_irq;
 };
@@ -653,7 +659,8 @@ bool draw_allowed(struct gpu *gpu, int y)
 	return (odd_a != odd_b);
 }
 
-void draw_pixel(struct gpu *gpu, struct pixel *pixel)
+static void draw_pixel_at(struct gpu *gpu, const struct pixel *pixel,
+	int x, int y)
 {
 	struct render_data *render_data = pixel->render_data;
 	struct color dest;
@@ -673,32 +680,11 @@ void draw_pixel(struct gpu *gpu, struct pixel *pixel)
 	int dither_y;
 	bool opaque;
 
-	/* Add drawing offset to pixel coordinates */
-	pixel->x += gpu->drawing_offset_x;
-	pixel->y += gpu->drawing_offset_y;
+	/* Coordinates have already been clipped by the caller. */
+	pixel_off = (x + y * FB_W) * sizeof(uint16_t);
 
-	/* Discard pixel if it is outside the frame buffer */
-	if ((pixel->x < 0) ||
-		(pixel->y < 0) ||
-		(pixel->x >= FB_W) ||
-		(pixel->y >= FB_H))
-		return;
-
-	/* Discard pixel if it is outside of the clip area */
-	if ((pixel->x < gpu->drawing_area_x1) ||
-		(pixel->y < gpu->drawing_area_y1) ||
-		(pixel->x > gpu->drawing_area_x2) ||
-		(pixel->y > gpu->drawing_area_y2))
-		return;
-
-	/* Compute pixel offset */
-	pixel_off = (pixel->x + pixel->y * FB_W) * sizeof(uint16_t);
-
-	/* Get existing pixel data within frame buffer */
-	bg = (gpu->vram[pixel_off] << 8) | gpu->vram[pixel_off + 1];
-
-	/* Stop processing if mask out mode is on and pixel is masked (MSB) */
-	if (gpu->stat.draw_pixels && bitops_getw(&bg, 15, 1))
+	/* A masked destination can be rejected without loading its low byte. */
+	if (gpu->stat.draw_pixels && (gpu->vram[pixel_off] & 0x80))
 		return;
 
 	/* Set initial color components and data */
@@ -795,8 +781,8 @@ void draw_pixel(struct gpu *gpu, struct pixel *pixel)
 	/* Handle dithering if requested */
 	if (render_data->dithering) {
 		/* Get dither value from 4x4 dither pattern */
-		dither_x = pixel->x & 0x03;
-		dither_y = pixel->y & 0x03;
+		dither_x = x & 0x03;
+		dither_y = y & 0x03;
 		dither = dither_pattern[dither_x + dither_y * 4];
 
 		/* Set color components */
@@ -817,7 +803,8 @@ void draw_pixel(struct gpu *gpu, struct pixel *pixel)
 
 	/* Check if semi-transparency mode is requested */
 	if (!opaque) {
-		/* Extract color components from existing data */
+		/* Only semitransparent pixels need the destination color. */
+		bg = (gpu->vram[pixel_off] << 8) | gpu->vram[pixel_off + 1];
 		dest.r = bitops_getw(&bg, 0, 5);
 		dest.g = bitops_getw(&bg, 5, 5);
 		dest.b = bitops_getw(&bg, 10, 5);
@@ -853,51 +840,101 @@ void draw_pixel(struct gpu *gpu, struct pixel *pixel)
 		b = (b >= 0x00) ? ((b <= 0x1F) ? b : 0x1F) : 0x00;
 	}
 
-	/* Fill color components */
-	bitops_setw(&data, 0, 5, r);
-	bitops_setw(&data, 5, 5, g);
-	bitops_setw(&data, 10, 5, b);
-
-	/* Force masking bit (MSB) if required */
+	/* Replace RGB; retain the texel mask bit unless forcing it on. */
+	data = (data & 0x8000) | r | (g << 5) | (b << 10);
 	if (gpu->stat.set_mask_bit)
-		bitops_setw(&data, 15, 1, 1);
+		data |= 0x8000;
 
 	/* Write data to frame buffer */
 	gpu->vram[pixel_off] = data >> 8;
 	gpu->vram[pixel_off + 1] = data;
 }
 
+void draw_pixel(struct gpu *gpu, struct pixel *pixel)
+{
+	int x = pixel->x + gpu->drawing_offset_x;
+	int y = pixel->y + gpu->drawing_offset_y;
+
+	if (x < 0 || y < 0 || x >= FB_W || y >= FB_H ||
+		x < gpu->drawing_area_x1 || y < gpu->drawing_area_y1 ||
+		x > gpu->drawing_area_x2 || y > gpu->drawing_area_y2)
+		return;
+
+	draw_pixel_at(gpu, pixel, x, y);
+}
+
 void draw_line(struct gpu *gpu, struct line *line)
 {
 	struct pixel pixel;
-	float x;
-	struct color c;
-	uint8_t u;
+	int x;
+	int start;
+	int left;
+	int right;
+	int y = (int)line->y + gpu->drawing_offset_y;
 	float f;
+	float width;
+	uint16_t packed;
+	uint8_t *dest;
+	int dr, dg, db;
+	float du;
 
-	/* Copy render data */
+	/* The hardware's coordinate and offset ranges fit in int16_t.
+	 * Reject invisible rows and compute the horizontal clip once.
+	 */
+	if (y < gpu->drawing_area_y1 || y > gpu->drawing_area_y2 ||
+		y < 0 || y >= FB_H)
+		return;
+
+	left = gpu->drawing_area_x1;
+	right = gpu->drawing_area_x2;
+	if (right >= FB_W)
+		right = FB_W - 1;
+	left -= gpu->drawing_offset_x;
+	right -= gpu->drawing_offset_x;
+
+	start = (int)floorf(line->x1);
+	if (start < left)
+		start = left;
+	right = (right < (int)ceilf(line->x2) - 1) ?
+		right : (int)ceilf(line->x2) - 1;
+	if (start > right)
+		return;
+
+	dr = line->c2.r - line->c1.r;
+	dg = line->c2.g - line->c1.g;
+	db = line->c2.b - line->c1.b;
+	du = line->u2 - line->u1;
+	width = line->x2 - line->x1;
+
+	/* Flat opaque spans need neither interpolation nor destination reads. */
+	if (!dr && !dg && !db && !line->render_data->textured &&
+		line->render_data->opaque && !line->render_data->dithering &&
+		!gpu->stat.draw_pixels) {
+		packed = (line->c1.r >> 3) | ((line->c1.g >> 3) << 5) |
+			((line->c1.b >> 3) << 10);
+		if (gpu->stat.set_mask_bit)
+			packed |= 0x8000;
+		dest = gpu->vram + (y * FB_W + start + gpu->drawing_offset_x) *
+			sizeof(uint16_t);
+		for (x = start; x <= right; x++) {
+			*dest++ = packed >> 8;
+			*dest++ = packed;
+		}
+		return;
+	}
+
 	pixel.render_data = line->render_data;
+	pixel.v = line->v;
+	for (x = start; x <= right; x++) {
+		f = (x - line->x1) / width;
+		f = (f > 0.0f) ? f : 0.0f;
 
-	/* Draw line */
-	for (x = floor(line->x1); x < line->x2; x++) {
-		/* Get interpolation factor */
-		f = fmaxf((x - line->x1) / (line->x2 - line->x1), 0.0f);
+		pixel.c.r = line->c1.r + f * dr;
+		pixel.c.g = line->c1.g + f * dg;
+		pixel.c.b = line->c1.b + f * db;
+		pixel.u = line->u1 + f * du;
 
-		/* Interpolate color */
-		c.r = line->c1.r + f * (line->c2.r - line->c1.r);
-		c.g = line->c1.g + f * (line->c2.g - line->c1.g);
-		c.b = line->c1.b + f * (line->c2.b - line->c1.b);
-
-		/* Interpolate texture U coordinate */
-		u = line->u1 + f * (line->u2 - line->u1);
-
-		/* Build and draw pixel */
-		pixel.x = x;
-		pixel.y = line->y;
-		pixel.c = c;
-		pixel.u = u;
-		pixel.v = line->v;
-		draw_pixel(gpu, &pixel);
+		draw_pixel_at(gpu, &pixel, x + gpu->drawing_offset_x, y);
 	}
 }
 
@@ -915,8 +952,9 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 	float x2_inc;
 	float t1;
 	float t2;
-	float t3;
-	float t4;
+	float lengths[2];
+	float dx;
+	float dy;
 	float f;
 
 	/* Swap second and third vertices if needed */
@@ -948,6 +986,14 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 	x1 = triangle->x1;
 	x2 = triangle->x1;
 
+	/* Edge lengths are invariant across scanlines. */
+	dx = triangle->x2 - triangle->x1;
+	dy = triangle->y2 - triangle->y1;
+	lengths[0] = sqrtf((dx * dx) + (dy * dy));
+	dx = triangle->x3 - triangle->x1;
+	dy = triangle->y3 - triangle->y1;
+	lengths[1] = sqrtf((dx * dx) + (dy * dy));
+
 	/* Copy render data */
 	l.render_data = triangle->render_data;
 
@@ -961,11 +1007,9 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		/* Compute first line vertex interpolation factor */
 		t1 = triangle->x1 - x1;
 		t2 = triangle->y1 - y;
-		t3 = triangle->x2 - triangle->x1;
-		t4 = triangle->y2 - triangle->y1;
 		f = sqrtf((t1 * t1) + (t2 * t2));
-		if ((t3 != 0.0f) || (t4 != 0.0f))
-			f /= sqrtf((t3 * t3) + (t4 * t4));
+		if (lengths[0] != 0.0f)
+			f /= lengths[0];
 
 		/* Compute first vertex color */
 		l.c1.r = triangle->c1.r + f * (triangle->c2.r - triangle->c1.r);
@@ -978,11 +1022,9 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		/* Compute second line vertex interpolation factor */
 		t1 = triangle->x1 - x2;
 		t2 = triangle->y1 - y;
-		t3 = triangle->x3 - triangle->x1;
-		t4 = triangle->y3 - triangle->y1;
 		f = sqrtf((t1 * t1) + (t2 * t2));
-		if ((t3 != 0.0f) || (t4 != 0.0f))
-			f /= sqrtf((t3 * t3) + (t4 * t4));
+		if (lengths[1] != 0.0f)
+			f /= lengths[1];
 
 		/* Compute second vertex color */
 		l.c2.r = triangle->c1.r + f * (triangle->c3.r - triangle->c1.r);
@@ -1022,8 +1064,9 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 	float x2_inc;
 	float t1;
 	float t2;
-	float t3;
-	float t4;
+	float lengths[2];
+	float dx;
+	float dy;
 	float f;
 
 	/* Swap first and second vertices if needed */
@@ -1055,6 +1098,14 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 	x1 = triangle->x3;
 	x2 = triangle->x3;
 
+	/* Edge lengths are invariant across scanlines. */
+	dx = triangle->x3 - triangle->x1;
+	dy = triangle->y3 - triangle->y1;
+	lengths[0] = sqrtf((dx * dx) + (dy * dy));
+	dx = triangle->x3 - triangle->x2;
+	dy = triangle->y3 - triangle->y2;
+	lengths[1] = sqrtf((dx * dx) + (dy * dy));
+
 	/* Copy render data */
 	l.render_data = triangle->render_data;
 
@@ -1068,11 +1119,9 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		/* Compute first line interpolation factor */
 		t1 = triangle->x3 - x1;
 		t2 = triangle->y3 - y;
-		t3 = triangle->x3 - triangle->x1;
-		t4 = triangle->y3 - triangle->y1;
 		f = sqrtf((t1 * t1) + (t2 * t2));
-		if ((t3 != 0.0f) || (t4 != 0.0f))
-			f /= sqrtf((t3 * t3) + (t4 * t4));
+		if (lengths[0] != 0.0f)
+			f /= lengths[0];
 
 		/* Compute first vertex color */
 		l.c1.r = triangle->c3.r + f * (triangle->c1.r - triangle->c3.r);
@@ -1085,11 +1134,9 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		/* Compute second line interpolation factor */
 		t1 = triangle->x3 - x2;
 		t2 = triangle->y3 - y;
-		t3 = triangle->x3 - triangle->x2;
-		t4 = triangle->y3 - triangle->y2;
 		f = sqrtf((t1 * t1) + (t2 * t2));
-		if ((t3 != 0.0f) || (t4 != 0.0f))
-			f /= sqrtf((t3 * t3) + (t4 * t4));
+		if (lengths[1] != 0.0f)
+			f /= lengths[1];
 
 		/* Compute second vertex color */
 		l.c2.r = triangle->c3.r + f * (triangle->c2.r - triangle->c3.r);
@@ -2913,12 +2960,50 @@ void cmd_start_of_display_area(struct gpu *gpu, union cmd cmd)
 	gpu->display_area_src_y = cmd.start_of_display_area.y;
 }
 
+static void gpu_update_scanout(struct gpu *gpu)
+{
+	int w;
+	int h;
+	int width;
+	int height;
+
+	video_get_size(&w, &h);
+	/* The scanout width determines the GPU clocks per pixel. */
+	switch (w) {
+	case 256: gpu->dot_cycles = 10; break;
+	case 320: gpu->dot_cycles = 8; break;
+	case 368: gpu->dot_cycles = 7; break;
+	case 512: gpu->dot_cycles = 5; break;
+	default: gpu->dot_cycles = 4; break;
+	}
+
+	gpu->interlaced_480 = gpu->stat.vertical_res &&
+		gpu->stat.vertical_interlace;
+	width = gpu->display_area_dest_x2 - gpu->display_area_dest_x1;
+	height = gpu->display_area_dest_y2 - gpu->display_area_dest_y1;
+
+	/* The displayed width rounds to a multiple of four pixels. */
+	width = ((width / gpu->dot_cycles) + 2) & ~3;
+	if (gpu->interlaced_480)
+		height *= 2;
+
+	/* The horizontal counter and display registers are at most 12 bits.
+	 * A rounded-up Q16 reciprocal gives exact quotients over that range
+	 * for each of the supported dot divisors, without a per-dot divide.
+	 */
+	gpu->dot_reciprocal = (65536 + gpu->dot_cycles - 1) /
+		gpu->dot_cycles;
+	gpu->display_cycles = ((width > w) ? w : width) * gpu->dot_cycles;
+	gpu->display_height = (height > h) ? h : height;
+}
+
 /* GP1(06h) - Horizontal Display range (on Screen) */
 void cmd_horizontal_display_range(struct gpu *gpu, union cmd cmd)
 {
 	/* Save horizontal display range */
 	gpu->display_area_dest_x1 = cmd.horizontal_display_range.x1;
 	gpu->display_area_dest_x2 = cmd.horizontal_display_range.x2;
+	gpu_update_scanout(gpu);
 }
 
 /* GP1(07h) - Vertical Display range (on Screen) */
@@ -2927,6 +3012,7 @@ void cmd_vertical_display_range(struct gpu *gpu, union cmd cmd)
 	/* Save horizontal display range */
 	gpu->display_area_dest_y1 = cmd.vertical_display_range.y1;
 	gpu->display_area_dest_y2 = cmd.vertical_display_range.y2;
+	gpu_update_scanout(gpu);
 }
 
 /* GP1(08h) - Display mode */
@@ -2988,6 +3074,7 @@ void cmd_display_mode(struct gpu *gpu, union cmd cmd)
 	/* Update screen resolution if requested */
 	if ((w != prev_w) || (h != prev_h))
 		video_set_size(w, h);
+	gpu_update_scanout(gpu);
 }
 
 /* GP1(09h) - Texture Disable */
@@ -3717,7 +3804,6 @@ void gpu_inc_counters(struct gpu *gpu, int num_cycles)
 	int prev_h;
 	int num_cycles_per_scanline;
 	int num_scanlines;
-	bool mode_480;
 	bool vblk;
 
 	/* Get number of cycles per scanline based on video mode:
@@ -3746,10 +3832,6 @@ void gpu_inc_counters(struct gpu *gpu, int num_cycles)
 
 	/* Handle H counter reset */
 	if (gpu->h >= num_cycles_per_scanline) {
-		/* Set 480-lines mode flag */
-		mode_480 = (gpu->stat.vertical_res == 1);
-		mode_480 &= (gpu->stat.vertical_interlace == 1);
-
 		/* Reset H counter */
 		gpu->h -= num_cycles_per_scanline;
 
@@ -3757,7 +3839,7 @@ void gpu_inc_counters(struct gpu *gpu, int num_cycles)
 		gpu->v++;
 
 		/* In 240-lines mode, the odd/even bit changes per scanline. */
-		if (!mode_480)
+		if (!gpu->interlaced_480)
 			gpu->odd = (gpu->v & 1);
 
 		/* Handle VBLANK start */
@@ -3775,7 +3857,7 @@ void gpu_inc_counters(struct gpu *gpu, int num_cycles)
 
 			/* In 480-lines mode, the odd/even flag changes per
 			frame. */
-			if (mode_480)
+			if (gpu->interlaced_480)
 				gpu->odd = !gpu->odd;
 		}
 
@@ -3795,7 +3877,7 @@ void gpu_inc_counters(struct gpu *gpu, int num_cycles)
 	}
 
 	/* Fire dot clock event */
-	event_fire("dot_clk");
+	event_emit(gpu->dot_clock);
 }
 
 void gpu_tick(struct gpu *gpu)
@@ -3804,82 +3886,29 @@ void gpu_tick(struct gpu *gpu)
 	uint32_t offset;
 	uint16_t src_x;
 	uint16_t src_y;
-	int size_x;
-	int size_y;
 	int x;
 	int y;
-	int w;
-	int h;
-	int num_cycles;
-	bool mode_480;
+	int num_cycles = gpu->dot_cycles;
 	struct color c;
-
-	/* Get current screen size */
-	video_get_size(&w, &h);
-
-	/* Get number of cycles to consume based on horizontal resolution:
-	PSX.256-pix Dotclock =  5.322240MHz (44100Hz * 300h * 11 / 7 / 10)
-	PSX.320-pix Dotclock =  6.652800MHz (44100Hz * 300h * 11 / 7 / 8)
-	PSX.368-pix Dotclock =  7.603200MHz (44100Hz * 300h * 11 / 7 / 7)
-	PSX.512-pix Dotclock = 10.644480MHz (44100Hz * 300h * 11 / 7 / 5)
-	PSX.640-pix Dotclock = 13.305600MHz (44100Hz * 300h * 11 / 7 / 4) */
-	switch (w) {
-	case 256:
-		num_cycles = 10;
-		break;
-	case 320:
-		num_cycles = 8;
-		break;
-	case 368:
-		num_cycles = 7;
-		break;
-	case 512:
-		num_cycles = 5;
-		break;
-	case 640:
-	default:
-		num_cycles = 4;
-		break;
-	}
 
 	/* Check if display is enabled */
 	if (!gpu->stat.display_disable) {
-		/* Get 480-lines mode flag */
-		mode_480 = (gpu->stat.vertical_res == 1);
-		mode_480 &= (gpu->stat.vertical_interlace == 1);
-
-		/* Get display area size */
-		size_x = gpu->display_area_dest_x2 - gpu->display_area_dest_x1;
-		size_y = gpu->display_area_dest_y2 - gpu->display_area_dest_y1;
-
-		/* Adapt horizontal size: the number of displayed pixels per
-		line is "(((X2 - X1) / cycles_per_pix) + 2) AND NOT 3" (ie. the
-		hardware is rounding the width up/down to a multiple of 4
-		pixels). */
-		size_x = ((size_x / num_cycles) + 2) & ~3;
-
-		/* Adapt vertical size based on 480-lines mode */
-		if (mode_480)
-			size_y *= 2;
-
-		/* Clamp dimensions if needed */
-		if (size_x > w)
-			size_x = w;
-		if (size_y > h)
-			size_y = h;
-
 		/* Compute destination X/Y coordinates */
-		x = (gpu->h - gpu->display_area_dest_x1) / num_cycles;
+		x = gpu->h - gpu->display_area_dest_x1;
 		y = gpu->v - gpu->display_area_dest_y1;
 
 		/* Adapt Y coord based on 480-lines mode and odd/even state */
-		if (mode_480) {
+		if (gpu->interlaced_480) {
 			y *= 2;
 			y += gpu->stat.odd ? 1 : 0;
 		}
 
 		/* Draw pixel if within screen bounds */
-		if ((x >= 0) && (x < size_x) && (y >= 0) && (y < size_y)) {
+		if ((gpu->display_cycles > 0) && (x > -num_cycles) &&
+			(x < gpu->display_cycles) && (y >= 0) &&
+			(y < gpu->display_height)) {
+			/* A small negative offset previously truncated to zero. */
+			x = (x > 0) ? (x * gpu->dot_reciprocal) >> 16 : 0;
 			src_y = (y + gpu->display_area_src_y) % FB_H;
 			offset = src_y * FB_W * sizeof(uint16_t);
 
@@ -3900,9 +3929,9 @@ void gpu_tick(struct gpu *gpu)
 				offset += src_x * sizeof(uint16_t);
 				data = gpu->vram[offset] << 8;
 				data |= gpu->vram[offset + 1];
-				c.r = bitops_getw(&data, 0, 5) << 3;
-				c.g = bitops_getw(&data, 5, 5) << 3;
-				c.b = bitops_getw(&data, 10, 5) << 3;
+				c.r = (data & 31) << 3;
+				c.g = ((data >> 5) & 31) << 3;
+				c.b = ((data >> 10) & 31) << 3;
 			}
 
 			/* Draw pixel on screen */
@@ -3955,6 +3984,8 @@ bool gpu_init(struct controller_instance *instance)
 	gpu->dma_channel.ops = &gpu_dma_ops;
 	gpu->dma_channel.data = gpu;
 	dma_channel_add(&gpu->dma_channel);
+
+	gpu->dot_clock = event_resolve("dot_clk");
 
 	/* Add GPU clock */
 	res = resource_get("clk",

@@ -27,6 +27,7 @@
 #define CHAR_LEN_8BITS	3
 
 #define DEFAULT_BAUD	0x0088
+#define BAUD_COUNTER_WRAP (1u << 21)
 
 union joy_tx_data {
 	uint32_t raw;
@@ -109,6 +110,7 @@ struct psx_ctrl {
 	union joy_mode joy_mode;
 	union joy_ctrl joy_ctrl;
 	uint16_t joy_baud;
+	uint64_t baud_anchor;
 	uint8_t tx_buffer;
 	bool start;
 	bool tx_en_latch;
@@ -159,6 +161,50 @@ uint16_t psx_ctrl_readw(struct psx_ctrl *ctrl, address_t address)
 	return psx_ctrl_readl(ctrl, address);
 }
 
+static unsigned int psx_ctrl_baud_reload(struct psx_ctrl *ctrl)
+{
+	switch (ctrl->joy_mode.br_reload_factor) {
+	case MUL16:
+		return ctrl->joy_baud * 8u;
+	case MUL64:
+		return ctrl->joy_baud * 32u;
+	default:
+		return ctrl->joy_baud / 2u;
+	}
+}
+
+static void psx_ctrl_update_idle_baud(struct psx_ctrl *ctrl)
+{
+	uint64_t now;
+	uint64_t elapsed;
+	uint64_t expirations;
+	unsigned int first;
+	unsigned int reload;
+	unsigned int period;
+
+	if (ctrl->clock.enabled)
+		return;
+
+	now = clock_periodic_ticks(&ctrl->clock);
+	elapsed = now - ctrl->baud_anchor;
+	ctrl->baud_anchor = now;
+	first = ctrl->joy_stat.br_timer;
+	if (!first)
+		first = BAUD_COUNTER_WRAP;
+
+	if (elapsed < first) {
+		ctrl->joy_stat.br_timer -= elapsed;
+		return;
+	}
+
+	elapsed -= first;
+	reload = psx_ctrl_baud_reload(ctrl);
+	period = reload ? reload : BAUD_COUNTER_WRAP;
+	expirations = 1 + elapsed / period;
+	ctrl->joy_stat.br_timer = reload - (elapsed % period);
+	ctrl->bit_clk_state ^= (expirations & 1);
+}
+
 uint32_t psx_ctrl_readl(struct psx_ctrl *ctrl, address_t address)
 {
 	union joy_rx_data joy_rx_data;
@@ -183,7 +229,7 @@ uint32_t psx_ctrl_readl(struct psx_ctrl *ctrl, address_t address)
 		ctrl->joy_stat.rx_fifo_not_empty = (ctrl->rx_fifo.num != 0);
 		break;
 	case JOY_STAT:
-		/* Read register */
+		psx_ctrl_update_idle_baud(ctrl);
 		l = ctrl->joy_stat.raw;
 		break;
 	case JOY_MODE:
@@ -219,6 +265,10 @@ void psx_ctrl_writew(struct psx_ctrl *ctrl, uint16_t w, address_t address)
 void psx_ctrl_writel(struct psx_ctrl *ctrl, uint32_t l, address_t address)
 {
 	union joy_tx_data joy_tx_data;
+
+	/* Materialize the old baud phase before changing register state. */
+	psx_ctrl_update_idle_baud(ctrl);
+	ctrl->clock.enabled = true;
 
 	/* Handle register write */
 	switch (address) {
@@ -360,27 +410,10 @@ void psx_ctrl_handle_interrupts(struct psx_ctrl *ctrl)
 
 void psx_ctrl_reload_timer(struct psx_ctrl *ctrl)
 {
-	int br_factor;
-
-	/* Get baudrate factor */
-	switch (ctrl->joy_mode.br_reload_factor) {
-	case MUL1A:
-	case MUL1B:
-		br_factor = 1;
-		break;
-	case MUL16:
-		br_factor = 16;
-		break;
-	case MUL64:
-		br_factor = 64;
-		break;
-	}
-
-	/* Timer reload occurs when writing to JOY_BAUD, and, automatically when
-	the baudrate timer reaches zero. Upon reload, the 16bit reload value is
-	multiplied by the baudrate factor, divided by 2, and then copied to the
-	21bit baudrate timer. */
-	ctrl->joy_stat.br_timer = ctrl->joy_baud * br_factor / 2;
+	/* The 16-bit baud register is scaled by the configured factor,
+	 * divided by two, and copied into the 21-bit counter.
+	 */
+	ctrl->joy_stat.br_timer = psx_ctrl_baud_reload(ctrl);
 }
 
 void psx_ctrl_transfer(struct psx_ctrl *ctrl)
@@ -479,9 +512,19 @@ void psx_ctrl_transfer(struct psx_ctrl *ctrl)
 
 void psx_ctrl_tick(struct psx_ctrl *ctrl)
 {
+	/* With no byte, ACK or IRQ work pending, only the baud counter and
+	 * bit phase change. Account for them lazily from the shared clock.
+	 */
+	if (!ctrl->start && !ctrl->bit_num && !ctrl->joy_stat.ack_input_lvl &&
+		!ctrl->joy_stat.int_req &&
+		!ctrl->joy_ctrl.tx_int_en && !ctrl->joy_ctrl.rx_int_en) {
+		ctrl->baud_anchor = clock_periodic_ticks(&ctrl->clock) - 1;
+		ctrl->clock.enabled = false;
+		return;
+	}
+
 	/* The 21bit timer decreases at 33MHz. */
 	ctrl->joy_stat.br_timer--;
-	clock_consume(1);
 
 	/* Return already if timer is not 0 */
 	if (ctrl->joy_stat.br_timer != 0)
@@ -530,7 +573,7 @@ bool psx_ctrl_init(struct controller_instance *instance)
 	ctrl->clock.rate = res->data.clk;
 	ctrl->clock.data = ctrl;
 	ctrl->clock.tick = (clock_tick_t)psx_ctrl_tick;
-	clock_add(&ctrl->clock);
+	clock_add_periodic(&ctrl->clock);
 
 	/* Get IRQ */
 	res = resource_get("irq",

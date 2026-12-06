@@ -1,6 +1,12 @@
 bin_PROGRAMS = emux
-check_PROGRAMS =
-TESTS =
+test_memory_SOURCES = tests/memory.c main/memory.c
+test_memory_CPPFLAGS = -I$(srcdir)/include
+
+test_clock_SOURCES = tests/clock.c main/clock.c
+test_clock_CPPFLAGS = -I$(srcdir)/include
+
+check_PROGRAMS = test-memory test-clock
+TESTS = test-memory test-clock
 emux_CFLAGS = -I$(srcdir)/include -Wall -Wextra -Werror \
 	$(ROXML_CFLAGS) \
 	$(CACA_CFLAGS) \
@@ -184,7 +190,8 @@ if CONFIG_CONTROLLER_DMA_PSX
 emux_SOURCES += controllers/dma/psx_dma.c
 check_PROGRAMS += test-psx-dma
 TESTS += test-psx-dma
-test_psx_dma_SOURCES = tests/psx_dma.c controllers/dma/psx_dma.c main/resource.c
+test_psx_dma_SOURCES = tests/psx_dma.c controllers/dma/psx_dma.c \
+	main/resource.c main/memory.c
 test_psx_dma_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_INPUT_GB
@@ -198,6 +205,12 @@ emux_SOURCES += controllers/input/sms_controller.c
 endif
 if CONFIG_CONTROLLER_INPUT_PSX
 emux_SOURCES += controllers/input/psx_controller.c
+check_PROGRAMS += test-psx-controller
+TESTS += test-psx-controller
+test_psx_controller_SOURCES = tests/psx_controller.c \
+	controllers/input/psx_controller.c main/clock.c main/memory.c \
+	main/resource.c
+test_psx_controller_CPPFLAGS = -I$(srcdir)/include
 emux_SOURCES += controllers/input/psx_controller.h
 emux_SOURCES += controllers/input/psx_dualshock.c
 endif
@@ -246,6 +259,11 @@ emux_SOURCES += controllers/timer/gb_timer.c
 endif
 if CONFIG_CONTROLLER_TIMER_PSX
 emux_SOURCES += controllers/timer/psx_timer.c
+check_PROGRAMS += test-psx-timer
+TESTS += test-psx-timer
+test_psx_timer_SOURCES = tests/psx_timer.c controllers/timer/psx_timer.c \
+	main/clock.c main/event.c main/memory.c main/resource.c
+test_psx_timer_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_VIDEO_GPU
 emux_SOURCES += controllers/video/gpu.c

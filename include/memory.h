@@ -90,6 +90,36 @@ extern int num_dma_channels;
 extern struct mops rom_mops;
 extern struct mops ram_mops;
 
+/* Pages with exactly one mapping can skip the ordered region scan. */
+#define MEMORY_PAGE_SHIFT 12
+#define MEMORY_PAGE_MASK ((1u << MEMORY_PAGE_SHIFT) - 1)
+#define MEMORY_CACHE_SIZE 1024
+
+struct memory_page {
+	struct region *region;
+	address_t page;
+	int bus_id;
+	bool valid;
+};
+
+extern struct memory_page memory_pages[MEMORY_CACHE_SIZE];
+
+struct region *memory_page_resolve(struct memory_page *entry,
+	int bus_id, address_t page);
+
+static inline struct region *memory_page_region(int bus_id, address_t address)
+{
+	address_t page = address >> MEMORY_PAGE_SHIFT;
+	struct memory_page *entry =
+		&memory_pages[(page ^ (unsigned int)bus_id) &
+			(MEMORY_CACHE_SIZE - 1)];
+
+	if (entry->valid && entry->page == page && entry->bus_id == bus_id)
+		return entry->region;
+
+	return memory_page_resolve(entry, bus_id, page);
+}
+
 #define DEFINE_MEMORY_READ(ext, type) \
 	static inline type memory_read##ext(int bus_id, address_t address) \
 	{ \
@@ -100,6 +130,11 @@ extern struct mops ram_mops;
 		int i; \
 		int j; \
 	\
+		r = memory_page_region(bus_id, address); \
+		if (r && r->mops->read##ext) \
+			return r->mops->read##ext(r->data, \
+				address - r->area->data.mem.start); \
+	 \
 		/* Parse regions */ \
 		for (i = 0; i < num_regions; i++) { \
 			r = regions[i]; \
@@ -152,6 +187,13 @@ extern struct mops ram_mops;
 		int i; \
 		int j; \
 	\
+		r = memory_page_region(bus_id, addr); \
+		if (r && r->mops->write##ext) { \
+			r->mops->write##ext(r->data, data, \
+				addr - r->area->data.mem.start); \
+			return; \
+		} \
+	 \
 		/* Parse regions */ \
 		num = 0; \
 		for (i = 0; i < num_regions; i++) { \
