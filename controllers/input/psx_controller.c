@@ -27,6 +27,10 @@
 #define CHAR_LEN_8BITS	3
 
 #define DEFAULT_BAUD	0x0088
+/* Approximate digital-pad /ACK delay (~10 us) and pulse (~2.8 us),
+ * measured in SIO master-clock cycles. */
+#define PAD_ACK_DELAY 338u
+#define PAD_ACK_WIDTH 96u
 #define BAUD_COUNTER_WRAP (1u << 21)
 
 union joy_tx_data {
@@ -110,6 +114,7 @@ struct psx_ctrl {
 	union joy_mode joy_mode;
 	union joy_ctrl joy_ctrl;
 	uint16_t joy_baud;
+	unsigned int ack_ticks;
 	uint64_t baud_anchor;
 	uint8_t tx_buffer;
 	bool start;
@@ -333,11 +338,18 @@ void psx_ctrl_writel(struct psx_ctrl *ctrl, uint32_t l, address_t address)
 			ctrl->joy_mode.raw = 0;
 			ctrl->joy_ctrl.raw = 0;
 			ctrl->joy_baud = DEFAULT_BAUD;
+			ctrl->ack_ticks = 0;
 		}
 
 		if (old_ctrl.joyn_output && (!ctrl->joy_ctrl.joyn_output ||
-		    old_ctrl.desired_slot_num != ctrl->joy_ctrl.desired_slot_num))
+		    old_ctrl.desired_slot_num != ctrl->joy_ctrl.desired_slot_num)) {
 			psx_ctrl_deselect(ctrl, old_ctrl.desired_slot_num + 1);
+			ctrl->ack_ticks = 0;
+			ctrl->joy_stat.ack_input_lvl = 0;
+		}
+
+		/* Re-evaluate level sources after acknowledge and enable writes. */
+		psx_ctrl_handle_interrupts(ctrl);
 
 		/* Lower write-only and unused bits (always 0 when read) */
 		ctrl->joy_ctrl.acknowledge = 0;
@@ -392,36 +404,25 @@ bool fifo_dequeue(struct fifo *fifo, uint8_t *data)
 
 void psx_ctrl_handle_interrupts(struct psx_ctrl *ctrl)
 {
+	bool request = false;
 	int n;
 
-	/* Reset interrupt request bit */
-	ctrl->joy_stat.int_req = 0;
-
-	/* Check if ACK interrupt is enabled */
-	if (ctrl->joy_ctrl.ack_int_en) {
-		/* Interrupt when /ACK is low */
-		ctrl->joy_stat.int_req |= ctrl->joy_stat.ack_input_lvl;
-	}
-
-	/* Check if TX interrupt is enabled */
-	if (ctrl->joy_ctrl.tx_int_en) {
-		/* Interrupt when TX ready flag 1 or 2 is set */
-		ctrl->joy_stat.int_req |= ctrl->joy_stat.tx_ready_1;
-		ctrl->joy_stat.int_req |= ctrl->joy_stat.tx_ready_2;
-	}
-
-	/* Check if RX interrupt is enabled */
+	if (ctrl->joy_ctrl.ack_int_en)
+		request |= ctrl->joy_stat.ack_input_lvl;
+	if (ctrl->joy_ctrl.tx_int_en)
+		request |= ctrl->joy_stat.tx_ready_1 || ctrl->joy_stat.tx_ready_2;
 	if (ctrl->joy_ctrl.rx_int_en) {
-		/* Get RX FIFO threshold (0..3 = 1, 2, 4, 8 bytes) */
 		n = 1 << ctrl->joy_ctrl.rx_int_mode;
-
-		/* Interrupt when n bytes are in RX FIFO */
-		ctrl->joy_stat.int_req |= (n == ctrl->rx_fifo.num);
+		request |= n == ctrl->rx_fifo.num;
 	}
 
-	/* Interrupt CPU if needed */
-	if (ctrl->joy_stat.int_req)
+	/* IRQ is sticky until JOY_CTRL acknowledges or resets it. I_STAT
+	 * sees the rising edge, not a repeated request for each SIO tick.
+	 */
+	if (request && !ctrl->joy_stat.int_req) {
+		ctrl->joy_stat.int_req = 1;
 		cpu_interrupt(ctrl->irq);
+	}
 }
 
 void psx_ctrl_reload_timer(struct psx_ctrl *ctrl)
@@ -474,9 +475,6 @@ void psx_ctrl_transfer(struct psx_ctrl *ctrl)
 
 		/* Always add stop bit */
 		ctrl->bit_num++;
-	} else {
-		/* Flag peripheral acknowledgment */
-		ctrl->joy_stat.ack_input_lvl = 0;
 	}
 
 	/* Return already if previous transfer is complete */
@@ -509,8 +507,8 @@ void psx_ctrl_transfer(struct psx_ctrl *ctrl)
 			if (!peripheral->send(peripheral, &rx_buffer))
 				continue;
 
-			/* Flag peripheral acknowledgment */
-			ctrl->joy_stat.ack_input_lvl = 1;
+			/* The pad asserts /ACK after processing the completed byte. */
+			ctrl->ack_ticks = PAD_ACK_DELAY + PAD_ACK_WIDTH;
 		}
 	}
 
@@ -528,11 +526,20 @@ void psx_ctrl_transfer(struct psx_ctrl *ctrl)
 
 void psx_ctrl_tick(struct psx_ctrl *ctrl)
 {
+	if (ctrl->ack_ticks) {
+		ctrl->ack_ticks--;
+		if (ctrl->ack_ticks == PAD_ACK_WIDTH) {
+			ctrl->joy_stat.ack_input_lvl = 1;
+			psx_ctrl_handle_interrupts(ctrl);
+		} else if (!ctrl->ack_ticks) {
+			ctrl->joy_stat.ack_input_lvl = 0;
+		}
+	}
+
 	/* With no byte, ACK or IRQ work pending, only the baud counter and
 	 * bit phase change. Account for them lazily from the shared clock.
 	 */
-	if (!ctrl->start && !ctrl->bit_num && !ctrl->joy_stat.ack_input_lvl &&
-		!ctrl->joy_stat.int_req &&
+	if (!ctrl->start && !ctrl->bit_num && !ctrl->ack_ticks &&
 		!ctrl->joy_ctrl.tx_int_en && !ctrl->joy_ctrl.rx_int_en) {
 		ctrl->baud_anchor = clock_periodic_ticks(&ctrl->clock) - 1;
 		ctrl->clock.enabled = false;
@@ -618,6 +625,7 @@ void psx_ctrl_reset(struct controller_instance *instance)
 	ctrl->joy_mode.raw = 0;
 	ctrl->joy_ctrl.raw = 0;
 	ctrl->joy_baud = DEFAULT_BAUD;
+	ctrl->ack_ticks = 0;
 	ctrl->tx_buffer = 0;
 	ctrl->start = false;
 	ctrl->tx_en_latch = false;

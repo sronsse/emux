@@ -16,10 +16,13 @@ static void discard_log(enum log_level level, const char *fmt, ...)
 
 log_print_t log_cb = discard_log;
 
+static unsigned int pad_irqs;
+static bool allow_pad_irqs;
+
 void cpu_interrupt(int irq)
 {
-	(void)irq;
-	assert(0 && "unexpected controller IRQ");
+	assert(irq == 7 && allow_pad_irqs);
+	pad_irqs++;
 }
 
 static void tick(unsigned int n)
@@ -102,6 +105,31 @@ static void test_controller_packet(struct controller_instance *psx)
 	memory_writew(0, 3, 0x0a);
 	assert(transfer(0x81) == 0xff); /* No leaked 5A from the old poll. */
 	memory_writew(0, 0, 0x0a);
+	/* Keep the IRQ request latched after the DSR/ACK pulse ends. */
+	allow_pad_irqs = true;
+	memory_writew(0, 0x1003, 0x0a);
+	assert(transfer(0x01) == 0xff);
+	assert(pad_irqs == 0);
+	for (unsigned int n = 0; n < 440 && !pad_irqs; n++)
+		tick(1);
+	assert(pad_irqs == 1);
+	assert(memory_readl(0, 4) & (1u << 7));
+	tick(95);
+	assert(memory_readl(0, 4) & (1u << 7));
+	tick(1);
+	assert((memory_readl(0, 4) & (1u << 7)) == 0);
+	assert(memory_readl(0, 4) & (1u << 9));
+	tick(500);
+	assert(pad_irqs == 1);
+	assert(memory_readl(0, 4) & (1u << 9));
+	memory_writew(0, 0x1013, 0x0a);
+	assert((memory_readl(0, 4) & (1u << 9)) == 0);
+	assert(transfer(0x42) == 0x41);
+	assert(pad_irqs == 1);
+	tick(440);
+	assert(pad_irqs == 2);
+	allow_pad_irqs = false;
+	memory_writew(0, 0x10, 0x0a);
 	pad->deinit(&instance);
 }
 
