@@ -3474,6 +3474,48 @@ void r3051_fetch(struct r3051 *cpu)
 	clock_consume(3);
 }
 
+static void r3051_execute_gte_before_interrupt(struct r3051 *cpu)
+{
+	union address address;
+	struct cache_line *line;
+	struct region *region;
+	union instruction next;
+	union instruction saved;
+
+	if (cpu->PC & 0x03)
+		return;
+
+	address.raw = PHYSICAL_ADDRESS(cpu->PC);
+	line = &cpu->instruction_cache[address.cache_line];
+
+	/* Inspect the next instruction without advancing the PC, filling
+	 * the I-cache, or reading through an I/O register.
+	 */
+	if (cpu->cache_ctrl.IS1 && !WITHIN_REGION(cpu->PC, KSEG1) &&
+		line->tag == address.tag && line->instructions[address.index].valid) {
+		next.raw = line->instructions[address.index].value;
+	} else {
+		region = memory_page_region(cpu->bus_id, address.raw);
+		if (!region || (region->mops != &ram_mops &&
+			region->mops != &rom_mops))
+			return;
+		next.raw = region->mops->readl(region->data,
+			address.raw - region->area->data.mem.start);
+	}
+
+	/* A pending GTE command is issued even when taking an IRQ.
+	 * EPC still points to the command so the BIOS can skip it on return.
+	 * COP2 register moves do not have this behavior.
+	 */
+	if (next.cop2.imm25 != 0x25)
+		return;
+
+	saved = cpu->instruction;
+	cpu->instruction = next;
+	r3051_opcode_COP2(cpu);
+	cpu->instruction = saved;
+}
+
 void r3051_handle_interrupts(struct r3051 *cpu)
 {
 	/* An interrupt must be both pending and unmasked in COP0. */
@@ -3481,6 +3523,8 @@ void r3051_handle_interrupts(struct r3051 *cpu)
 		(!(cpu->cop0.cause.IP & cpu->cop0.stat.Intr) &&
 		 !(cpu->cop0.cause.Sw & cpu->cop0.stat.Sw)))
 		return;
+
+	r3051_execute_gte_before_interrupt(cpu);
 
 	/* Raise exception */
 	r3051_raise_exception(cpu, EXCEPTION_Int);
