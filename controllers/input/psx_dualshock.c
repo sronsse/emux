@@ -11,6 +11,7 @@ struct psx_dualshock {
 	uint8_t counter;
 	bool active;
 	bool address_seen;
+	bool read_buttons;
 	uint16_t state;
 	struct input_config input_config;
 };
@@ -74,6 +75,9 @@ bool psx_dualshock_send(struct psx_peripheral *peripheral, uint8_t *data)
 		case 1:
 			/* Fill with idlo */
 			*data = 0x41;
+			/* The ID shifts out while the command is received. A digital
+			 * pad does not ACK unimplemented commands. */
+			ds->active = ds->read_buttons;
 			break;
 		case 2:
 			/* Fill with idhi */
@@ -100,6 +104,7 @@ static void psx_dualshock_deselect(struct psx_peripheral *peripheral)
 
 	ds->active = false;
 	ds->address_seen = false;
+	ds->read_buttons = false;
 	ds->counter = 0;
 }
 
@@ -111,6 +116,8 @@ void psx_dualshock_receive(struct psx_peripheral *peripheral, uint8_t data)
 	if (!ds->address_seen) {
 		ds->address_seen = true;
 		ds->active = data == 0x01;
+	} else if (ds->active && ds->counter == 1) {
+		ds->read_buttons = data == 0x42;
 	}
 }
 

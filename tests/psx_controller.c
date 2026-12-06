@@ -72,10 +72,20 @@ static void test_controller_packet(struct controller_instance *psx)
 	pad->reset(&instance);
 	memory_writew(0, 3, 0x0a);
 	assert(transfer(0x01) == 0xff);
-	assert(transfer(0x43) == 0x41);
+	assert(transfer(0x42) == 0x41);
 	assert(transfer(0x00) == 0x5a);
 	assert(transfer(0x01) == 0xff);
 	assert(transfer(0x00) == 0xff); /* Data 01 did not restart the packet. */
+	memory_writew(0, 0, 0x0a);
+
+	/* The ID shifts out alongside an unsupported command, then no
+	 * handshake or button bytes follow. */
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x43) == 0x41);
+	assert(transfer(0x00) == 0xff);
+	assert(transfer(0x01) == 0xff);
+	assert(transfer(0x00) == 0xff);
 	memory_writew(0, 0, 0x0a);
 
 	/* A memory-card address must not arm the pad, even if 01 follows. */
