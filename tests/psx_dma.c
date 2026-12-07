@@ -78,27 +78,85 @@ static void complete(unsigned int channel)
 	assert(!halted);
 }
 
-static void test_mdec_output_is_asynchronous(void)
+static void test_request_transfer_is_asynchronous(unsigned int channel,
+	uint32_t direction)
 {
 	unsigned int before = irq_count;
 
-	writel(DPCR, 8u << (1 * 4));
-	writel(DICR, MASTER_ENABLE | ENABLE(1));
-	writel(MADR(1), 0x1000);
-	writel(BCR(1), 0x00010020);
-	writel(CHCR(1), 0x01000200);
+	writel(DPCR, 8u << (channel * 4));
+	writel(DICR, 0x7f000000u);
+	writel(DICR, MASTER_ENABLE | ENABLE(channel));
+	writel(MADR(channel), 0x1000);
+	writel(BCR(channel), 0x00010020);
+	writel(CHCR(channel), 0x01000200 | direction);
 	assert(!halted && irq_count == before);
-	assert(readl(CHCR(1)) & 0x01000000);
+	assert(readl(CHCR(channel)) & 0x01000000);
 
 	current_clock->tick(current_clock->data);
 	assert(!halted && irq_count == before);
-	assert(readl(CHCR(1)) & 0x01000000);
+	assert(readl(CHCR(channel)) & 0x01000000);
 
 	current_clock->tick(current_clock->data);
 	assert(!halted && irq_count == before + 1);
-	assert(!(readl(CHCR(1)) & 0x01000000));
-	assert((readl(DICR) & (MASTER_FLAG | FLAG(1))) ==
-		(MASTER_FLAG | FLAG(1)));
+	assert(!(readl(CHCR(channel)) & 0x01000000));
+	assert((readl(DICR) & (MASTER_FLAG | FLAG(channel))) ==
+		(MASTER_FLAG | FLAG(channel)));
+}
+
+struct spu_payload {
+	uint32_t words[32];
+	unsigned int written;
+};
+
+static void spu_write(dma_channel_data_t *data, uint32_t word)
+{
+	struct spu_payload *payload = data;
+
+	assert(payload->written < 32);
+	payload->words[payload->written++] = word;
+	clock_consume(4);
+}
+
+static void test_spu_request_payload(void)
+{
+	struct resource area = MEM("ram", 0, 0x1000, 0x107f);
+	struct resource spu_channel = DMA("spu", 4);
+	struct spu_payload payload = { 0 };
+	struct dma_ops ops = { .writel = spu_write };
+	struct dma_channel channel = {
+		.res = &spu_channel, .ops = &ops, .data = &payload
+	};
+	uint8_t ram[128] = { 0 };
+	struct region memory = { .area = &area, .mops = &ram_mops, .data = ram };
+	unsigned int i, before = irq_count;
+
+	memory_region_add(&memory);
+	dma_channel_add(&channel);
+	for (i = 0; i < 32; i++)
+		memory_writel(0, 0x12345600u + i, 0x1000 + 4 * i);
+	writel(DPCR, 8u << (4 * 4));
+	writel(DICR, 0x7f000000u);
+	writel(DICR, MASTER_ENABLE | ENABLE(4));
+	writel(MADR(4), 0x1000);
+	writel(BCR(4), 0x00020010);
+	writel(CHCR(4), 0x01000201);
+	assert(!halted && irq_count == before && payload.written == 0);
+	current_clock->num_remaining_cycles = 0;
+	current_clock->tick(current_clock->data);
+	assert(!halted && irq_count == before && payload.written == 32);
+	assert(readl(CHCR(4)) & 0x01000000);
+	assert(current_clock->num_remaining_cycles == 128);
+	for (i = 0; i < 32; i++)
+		assert(payload.words[i] == 0x12345600u + i);
+	/* The clock manager invokes the next tick after transfer cycles. */
+	current_clock->tick(current_clock->data);
+	assert(!halted && irq_count == before + 1);
+	assert(!(readl(CHCR(4)) & 0x01000000));
+	assert((readl(DICR) & (MASTER_FLAG | FLAG(4))) ==
+		(MASTER_FLAG | FLAG(4)));
+
+	dma_channel_remove(&channel);
+	memory_region_remove(&memory);
 }
 
 static uint32_t gpu_word;
@@ -201,7 +259,12 @@ int main(void)
 	assert(irq_count == 2);
 	assert(regs->mops->readw(regs->data, DICR + 2) == 0x8090);
 	assert(readl(0x78) == 0);
-	test_mdec_output_is_asynchronous();
+	/* Request sync must leave software time to arm its completion
+	 * callback, unlike the SPU channel's manual transfer tested above.
+	 */
+	test_request_transfer_is_asynchronous(1, 0);
+	test_spu_request_payload();
+	test_request_transfer_is_asynchronous(4, 0);
 	test_gpu_linked_list();
 	memory_region_remove_all();
 	controller->deinit(&instance);

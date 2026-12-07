@@ -280,7 +280,12 @@ void psx_dma_writel(struct psx_dma *psx_dma, uint32_t l, address_t a)
 
 static bool psx_dma_halts_cpu(struct chcr *chcr, int ch)
 {
-	return !(ch == 1 && chcr->sync_mode == MODE_SYNC_TO_REQUESTS) &&
+	/* Request-mode MDEC output and SPU DMA run in blocks, not a
+	 * single CPU halt through completion. Keep the CPU runnable so
+	 * software can arm its callback before the completion interrupt.
+	 */
+	return !((ch == 1 || ch == 4) &&
+		chcr->sync_mode == MODE_SYNC_TO_REQUESTS) &&
 		!(ch == 2 && chcr->sync_mode == MODE_LINKED_LIST);
 }
 
@@ -302,10 +307,8 @@ void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch)
 	if (chcr->sync_mode == MODE_TRANSFER_ALL)
 		chcr->start_trigger = 0;
 
-	/* Request-mode MDEC output occurs in slices. Keep the CPU running
-	 * during the transfer's timing window so software can finish arming
-	 * the decode before the output-complete interrupt. The payload is
-	 * still moved in bulk and completion uses the DMA clock as usual.
+	/* Use the DMA clock for both blocking and request-driven transfer
+	 * completion; request-mode MDEC and SPU payloads still move in bulk.
 	 */
 	psx_dma->clock.enabled = true;
 	if (psx_dma_halts_cpu(chcr, ch))
