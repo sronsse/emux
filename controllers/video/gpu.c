@@ -1129,6 +1129,31 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	float v;
 	struct triangle flat;
 	float f;
+	float min_x = triangle->x1;
+	float max_x = triangle->x1;
+	float min_y = triangle->y1;
+	float max_y = triangle->y1;
+
+	/* The GPU drops triangles with an oversized vertex span before
+	 * clipping. This applies to each triangle of a quad separately. */
+	if (triangle->x2 < min_x)
+		min_x = triangle->x2;
+	if (triangle->x2 > max_x)
+		max_x = triangle->x2;
+	if (triangle->x3 < min_x)
+		min_x = triangle->x3;
+	if (triangle->x3 > max_x)
+		max_x = triangle->x3;
+	if (triangle->y2 < min_y)
+		min_y = triangle->y2;
+	if (triangle->y2 > max_y)
+		max_y = triangle->y2;
+	if (triangle->y3 < min_y)
+		min_y = triangle->y3;
+	if (triangle->y3 > max_y)
+		max_y = triangle->y3;
+	if (max_x - min_x >= FB_W || max_y - min_y >= FB_H)
+		return;
 
 	/* Swap first and second vertices if needed */
 	if (triangle->y2 < triangle->y1) {

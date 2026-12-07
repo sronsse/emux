@@ -222,6 +222,32 @@ int main(void)
 	assert(read_pixel(257, 121) == 0x001f);
 	gp0(0xe5000000);
 
+	/* Polygon size is tested on signed vertices before drawing-area
+	 * clipping. These oversized triangles otherwise reach visible pixels. */
+	gp0(0xe3000000);
+	gp0(0xe4000000 | 1023u | (511u << 10));
+	gp0(0x200000ff);
+	gp0(XY(-200 & 0x7ff, 260));
+	gp0(XY(824, 260));
+	gp0(XY(780, 325));
+	assert(read_pixel(780, 270) == 0);
+	gp0(0x200000ff);
+	gp0(XY(-199 & 0x7ff, 260));  /* Horizontal span 1023 is legal. */
+	gp0(XY(824, 260));
+	gp0(XY(780, 325));
+	assert(read_pixel(780, 270) == 0x001f);
+
+	gp0(0x2000ff00);
+	gp0(XY(850, -180 & 0x7ff));
+	gp0(XY(940, 332));
+	gp0(XY(850, 332));
+	assert(read_pixel(865, 280) == 0);
+	gp0(0x2000ff00);
+	gp0(XY(850, -179 & 0x7ff));  /* Vertical span 511 is legal. */
+	gp0(XY(940, 332));
+	gp0(XY(850, 332));
+	assert(read_pixel(865, 280) == 0x03e0);
+
 	/* A display-protected VRAM fill only touches the undrawn field.
 	 * Change the origin parity to exercise both choices, then switch
 	 * to progressive scanout and confirm both rows are writable.
