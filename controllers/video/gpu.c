@@ -1266,14 +1266,14 @@ void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle)
 	if (gpu->x_flip)
 		rectangle->u |= 0x01;
 
-	/* Initialize data */
-	v = rectangle->v;
-
 	/* Draw rectangle */
 	for (y = 0; y < rectangle->height; y++) {
 		/* Skip line if drawing is not allowed */
 		if (!draw_allowed(gpu, rectangle->y + y))
 			continue;
+
+		/* A protected scanline suppresses writes, not V progression. */
+		v = rectangle->v + (gpu->y_flip ? -y : y);
 
 		/* Reset texture U coordinate */
 		u = rectangle->u;
@@ -1291,9 +1291,6 @@ void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle)
 			/* Increment U coordinate based on horizontal flip */
 			u += gpu->x_flip ? -1 : 1;
 		}
-
-		/* Update V coordinate based on vertical flip */
-		v += gpu->y_flip ? -1 : 1;
 	}
 }
 
@@ -1464,7 +1461,9 @@ void cmd_fill_rectangle(struct gpu *gpu)
 	bitops_setw(&data, 10, 5, cmd.color.blue >> 3);
 
 	/* Fill rectangle (fill is not affected by mask settings) */
-	for (y = 0; y < h; y++)
+	for (y = 0; y < h; y++) {
+		if (!draw_allowed(gpu, (dest_y + y) & 0x1FF))
+			continue;
 		for (x = 0; x < w; x++) {
 			/* Compute offset */
 			offset = (dest_x + x) % FB_W;
@@ -1475,6 +1474,7 @@ void cmd_fill_rectangle(struct gpu *gpu)
 			gpu->vram[offset] = data >> 8;
 			gpu->vram[offset + 1] = data;
 		}
+	}
 
 	/* Flag command as complete */
 	gpu->fifo.cmd_in_progress = false;

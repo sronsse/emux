@@ -222,6 +222,66 @@ int main(void)
 	assert(read_pixel(257, 121) == 0x001f);
 	gp0(0xe5000000);
 
+	/* A display-protected VRAM fill only touches the undrawn field.
+	 * Change the origin parity to exercise both choices, then switch
+	 * to progressive scanout and confirm both rows are writable.
+	 */
+	memory_writel(0, 0x08000027, 4);  /* 640x480 interlaced */
+	memory_writel(0, 0x05000000, 4);  /* Display origin Y=0 */
+	gp0(0xe1000000);                  /* Disable drawing to display */
+	gp0(0x020000ff);
+	gp0(XY(672, 100));
+	gp0(XY(16, 2));
+	assert(read_pixel(672, 100) == 0);
+	assert(read_pixel(672, 101) == 0x001f);
+
+	memory_writel(0, 0x05000400, 4);  /* Display origin Y=1 */
+	gp0(0x0200ff00);
+	gp0(XY(672, 100));
+	gp0(XY(16, 2));
+	assert(read_pixel(672, 100) == 0x03e0);
+	assert(read_pixel(672, 101) == 0x001f);
+
+	gp0(0xe1000400);                  /* Allow drawing to display */
+	gp0(0x02ff0000);
+	gp0(XY(672, 100));
+	gp0(XY(16, 2));
+	assert(read_pixel(672, 100) == 0x7c00);
+	assert(read_pixel(672, 101) == 0x7c00);
+
+	memory_writel(0, 0x08000003, 4);  /* 640x240 noninterlaced */
+	gp0(0xe1000000);
+	gp0(0x020000ff);
+	gp0(XY(672, 100));
+	gp0(XY(16, 2));
+	assert(read_pixel(672, 100) == 0x001f);
+	assert(read_pixel(672, 101) == 0x001f);
+
+	/* Fields suppress writes without advancing their texture more slowly.
+	 * The source at y=0..63 was populated with words V+1 above.
+	 */
+	memory_writel(0, 0x08000027, 4);
+	memory_writel(0, 0x05000000, 4);
+	gp0(0xe1000101);                  /* 15-bit texture at X=64 */
+	gp0(0x65000000);
+	gp0(XY(700, 100));
+	gp0(0u);
+	gp0(XY(1, 6));
+	assert(read_pixel(700, 100) == 0);
+	assert(read_pixel(700, 101) == 2);
+	assert(read_pixel(700, 103) == 4);
+	assert(read_pixel(700, 105) == 6);
+
+	/* The flipped rectangle similarly skips source rows in reverse. */
+	gp0(0xe1002101);
+	gp0(0x65000000);
+	gp0(XY(702, 100));
+	gp0(UV(8));
+	gp0(XY(1, 6));
+	assert(read_pixel(702, 101) == 8);
+	assert(read_pixel(702, 103) == 6);
+	assert(read_pixel(702, 105) == 4);
+
 	clock_remove_all();
 	memory_region_remove_all();
 	dma_channel_remove_all();
