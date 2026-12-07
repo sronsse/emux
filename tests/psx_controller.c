@@ -5,6 +5,9 @@
 #include <memory.h>
 #include <input.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 struct list_link *controllers;
 
@@ -133,6 +136,96 @@ static void test_controller_packet(struct controller_instance *psx)
 	pad->deinit(&instance);
 }
 
+static void test_card_io(struct controller *controller,
+	struct controller_instance *instance)
+{
+	static unsigned char image[128 * 1024];
+	char name[] = "test-card-XXXXXX";
+	int fd = mkstemp(name);
+	FILE *fp;
+	unsigned int n;
+	uint8_t checksum;
+
+	assert(fd >= 0);
+	fp = fdopen(fd, "wb");
+	assert(fp);
+	image[0] = 'M';
+	image[1] = 'C';
+	for (n = 0; n < 128; n++)
+		image[128 + n] = n;
+	assert(fwrite(image, 1, sizeof(image), fp) == sizeof(image));
+	assert(fclose(fp) == 0);
+
+	assert(setenv("EMUX_PSX_CARD1", name, 1) == 0);
+	assert(controller->init(instance));
+	assert(unsetenv("EMUX_PSX_CARD1") == 0);
+	controller->reset(instance);
+	clock_reset();
+	memory_writew(0, 3u << 2, 8);
+	memory_writew(0, 20, 0x0e);
+
+	/* Read frame 1, including the address echo, XOR and final byte. */
+	memory_writew(0, 3, 0x0a);
+	assert(transfer(0x81) == 0xff);
+	assert(transfer(0x52) == 8);
+	assert(transfer(0) == 0x5a);
+	assert(transfer(0) == 0x5d);
+	assert(transfer(0) == 0);
+	assert(transfer(1) == 0);
+	assert(transfer(0) == 0x5c);
+	assert(transfer(0) == 0x5d);
+	assert(transfer(0) == 0);
+	assert(transfer(0) == 1);
+	checksum = 1;
+	for (n = 0; n < 128; n++) {
+		uint8_t byte = transfer(0);
+
+		assert(byte == n);
+		checksum ^= byte;
+	}
+	assert(transfer(0) == checksum && checksum == 1);
+	assert(transfer(0) == 0x47);
+	memory_writew(0, 0, 0x0a);
+
+	/* Valid write is acknowledged, but the imported file is immutable. */
+	memory_writew(0, 3, 0x0a);
+	(void)transfer(0x81);
+	assert(transfer(0x57) == 8);
+	(void)transfer(0);
+	(void)transfer(0);
+	(void)transfer(0);
+	(void)transfer(1);
+	for (n = 0; n < 128; n++)
+		(void)transfer(0x9a);
+	(void)transfer(1);
+	assert(transfer(0) == 0x5c);
+	assert(transfer(0) == 0x5d);
+	assert(transfer(0) == 0x47);
+	memory_writew(0, 0, 0x0a);
+
+	memory_writew(0, 3, 0x0a);
+	(void)transfer(0x81);
+	assert(transfer(0x52) == 0);
+	(void)transfer(0);
+	(void)transfer(0);
+	(void)transfer(0);
+	(void)transfer(1);
+	for (n = 0; n < 4; n++)
+		(void)transfer(0);
+	assert(transfer(0) == 0x9a);
+	memory_writew(0, 0, 0x0a);
+
+	fp = fopen(name, "rb");
+	assert(fp && !fseek(fp, 128, SEEK_SET));
+	assert(fgetc(fp) == 0);
+	assert(fclose(fp) == 0);
+	assert(unlink(name) == 0);
+
+	clock_remove_all();
+	memory_region_remove_all();
+	controller->deinit(instance);
+}
+
 int main(void)
 {
 	struct resource resources[] = {
@@ -178,5 +271,6 @@ int main(void)
 	clock_remove_all();
 	memory_region_remove_all();
 	controller->deinit(&instance);
+	test_card_io(controller, &instance);
 	return 0;
 }
