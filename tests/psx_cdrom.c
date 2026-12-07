@@ -21,6 +21,11 @@ static struct region *regs;
 #ifndef TEST_CDROM_SCHEDULER
 static struct clock *cmd_clock;
 static struct clock *data_clock;
+#else
+static unsigned int xa_sector_stride;
+static unsigned int xa_samples;
+static unsigned int xa_sector_count;
+static unsigned int xa_previous_sample;
 #endif
 static unsigned int irqs;
 static int audio_fixture;
@@ -120,10 +125,22 @@ bool cdrom_read_sector(void *dst, int sector, enum cdrom_read_mode mode)
 			return true;
 		}
 		p[15] = 2;
+#ifdef TEST_CDROM_SCHEDULER
+		/* 18.9 kHz mono XA: every 16 sectors at 1x, 32 at 2x. */
+		if (audio_fixture == 3) {
+			if (sector % xa_sector_stride)
+				return true;
+			if (xa_sector_count)
+				assert(xa_samples - xa_previous_sample == 9408);
+			assert(!audio.count);
+			xa_previous_sample = xa_samples;
+			xa_sector_count++;
+		}
+#endif
 		p[16] = 1;
 		p[17] = 1;
 		p[18] = 0x64;
-		p[19] = 1; /* 37.8 kHz stereo, 4-bit sound units. */
+		p[19] = audio_fixture == 3 ? 4 : 1;
 		memcpy(p + 20, p + 16, 4);
 		for (g = 0; g < 18; g++)
 			memset(p + 24 + g * 128 + 16, 0x27, 112);
@@ -661,13 +678,72 @@ static void tick_cpu(void *unused)
 	clock_consume(1);
 }
 
+static void tick_spu(void *unused)
+{
+	(void)unused;
+	xa_samples++;
+	(void)psx_cd_audio_pop(&audio);
+}
+
 static void wait_for_first_irq(uint8_t code)
 {
 	unsigned int i;
 
-	for (i = 0; i < 100000 && !(readb(REG_IRQ_FLAGS) & 7); i++)
+	for (i = 0; i < 500000 && !(readb(REG_IRQ_FLAGS) & 7); i++)
 		clock_tick_all(false);
 	assert((readb(REG_IRQ_FLAGS) & 7) == code);
+}
+
+static void test_xa_cadence(struct controller *controller,
+	struct controller_instance *instance, uint8_t mode, unsigned int stride)
+{
+	unsigned int i, irq_count;
+
+	controller->reset(instance);
+	clock_reset();
+	audio_fixture = 3;
+	xa_sector_stride = stride;
+	xa_sector_count = 0;
+	xa_samples = 0;
+
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x00); /* Start from LBA 0 on each replay. */
+	writeb(2, 0x02);
+	writeb(2, 0x00);
+	writeb(REG_COMMAND, 0x02);
+	writeb(REG_INDEX, 1);
+	wait_for_first_irq(3);
+	(void)readb(REG_RESPONSE);
+	writeb(REG_IRQ_FLAGS, 7);
+
+	writeb(REG_INDEX, 0);
+	writeb(2, mode);
+	writeb(REG_COMMAND, 0x0e);
+	writeb(REG_INDEX, 1);
+	wait_for_first_irq(3);
+	(void)readb(REG_RESPONSE);
+	writeb(REG_IRQ_FLAGS, 7);
+
+	writeb(REG_INDEX, 0);
+	writeb(REG_COMMAND, 0x1b);
+	writeb(REG_INDEX, 1);
+	wait_for_first_irq(3);
+	(void)readb(REG_RESPONSE);
+	writeb(REG_IRQ_FLAGS, 7);
+
+	irq_count = irqs;
+	for (i = 0; i < 45000000 && xa_sector_count < 3; i++) {
+		clock_tick_all(false);
+		if (irq_count != irqs) {
+			assert((readb(REG_IRQ_FLAGS) & 7) == 1);
+			(void)readb(REG_RESPONSE);
+			writeb(REG_IRQ_FLAGS, 7);
+			irq_count = irqs;
+		}
+	}
+	assert(xa_sector_count == 3);
 }
 
 int main(void)
@@ -684,6 +760,12 @@ int main(void)
 	struct controller *controller = list_get_next(&link);
 	struct clock peer = {
 		.rate = 33868800, .enabled = true, .tick = tick_cpu
+	};
+	struct clock gpu = {
+		.rate = 53222400, .enabled = true, .tick = tick_cpu
+	};
+	struct clock spu = {
+		.rate = PSX_AUDIO_RATE, .enabled = true, .tick = tick_spu
 	};
 	unsigned int i;
 
@@ -714,6 +796,12 @@ int main(void)
 	clock_tick_all(false);
 	assert((readb(REG_IRQ_FLAGS) & 7) == 2);
 	assert(!(readb(REG_RESPONSE) & 2));
+	writeb(REG_IRQ_FLAGS, 7);
+
+	clock_add(&gpu);
+	clock_add_periodic(&spu);
+	test_xa_cadence(controller, &instance, 0x40, 16);
+	test_xa_cadence(controller, &instance, 0xc0, 32);
 
 	clock_remove_all();
 	controller->deinit(&instance);

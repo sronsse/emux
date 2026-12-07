@@ -53,8 +53,11 @@
 #define CYCLES_2_STOP_DOUBLE	0x018A6076
 #define CYCLES_2_STOP_PAUSED	0x00001D7B
 #define CYCLES_2_STOP_SLICE	0x00100000
-#define CYCLES_READ_SINGLE	0x0006E1CD
-#define CYCLES_READ_DOUBLE	0x00036CD2
+/* The CD and SPU share the 33.8688 MHz clock. At 1x one sector
+ * spans 588 SPU samples (75 sectors/s), and at 2x it spans 294.
+ */
+#define CYCLES_READ_SINGLE	(588 * 768)
+#define CYCLES_READ_DOUBLE	(CYCLES_READ_SINGLE / 2)
 
 #define STATE_NORMAL		0x00
 #define STATE_READ		0x01
@@ -1762,7 +1765,7 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	}
 
 	/* Handle read timings based on speed */
-	clock_consume(playing ? 451584 : (cdrom->mode.speed == 0) ?
+	clock_consume(playing || !cdrom->mode.speed ?
 		CYCLES_READ_SINGLE : CYCLES_READ_DOUBLE);
 
 	/* Handle initialization, waiting for next iteration */
