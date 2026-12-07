@@ -44,6 +44,7 @@
 #define CYCLES_1_DEF_NORMAL	0x0000C4E1
 #define CYCLES_1_DEF_STOPPED	0x00005CF4
 #define CYCLES_1_INIT		0x00013CCE
+#define CYCLES_2_MOTOR_ON	3386880
 #define CYCLES_2_GETID		0x00004A00
 #define CYCLES_2_PAUSE_SINGLE	0x0021181C
 #define CYCLES_2_PAUSE_DOUBLE	0x0010BD93
@@ -51,6 +52,7 @@
 #define CYCLES_2_STOP_SINGLE	0x00D38ACA
 #define CYCLES_2_STOP_DOUBLE	0x018A6076
 #define CYCLES_2_STOP_PAUSED	0x00001D7B
+#define CYCLES_2_STOP_SLICE	0x00100000
 #define CYCLES_READ_SINGLE	0x0006E1CD
 #define CYCLES_READ_DOUBLE	0x00036CD2
 
@@ -240,7 +242,9 @@ struct psx_cdrom {
 	int data_header_lsn;
 	bool reading;
 	struct cmd cmd;
+	int stop_delay_cycles;
 	struct fifo resp_fifo;
+	bool replace_response;
 	struct fifo param_fifo;
 	struct fifo data_fifo;
 	struct sram sram;
@@ -280,7 +284,9 @@ static void cmd_handle_status(struct psx_cdrom *cdrom, uint8_t error);
 static void cmd_get_stat(struct psx_cdrom *cdrom);
 static void cmd_set_loc(struct psx_cdrom *cdrom);
 static void cmd_readn(struct psx_cdrom *cdrom);
+static void cmd_stop(struct psx_cdrom *cdrom);
 static void cmd_pause(struct psx_cdrom *cdrom);
+static void cdrom_update_subq(struct psx_cdrom *cdrom, int track);
 static void cmd_init(struct psx_cdrom *cdrom);
 static void cmd_mute(struct psx_cdrom *cdrom);
 static void cmd_demute(struct psx_cdrom *cdrom);
@@ -306,16 +312,12 @@ static struct dma_ops psx_cdrom_dma_ops = {
 
 void cmd_handle_status(struct psx_cdrom *cdrom, uint8_t error)
 {
-	/* Set error bit if needed */
-	if (error != 0)
-		cdrom->stat.error = 1;
+	/* Command errors describe this response, not the drive state. */
+	union stat status = cdrom->stat;
 
-	/* Set seek error bit if needed */
-	if (error == ERR_SEEK_FAILED)
-		cdrom->stat.seek_error = 1;
-
-	/* Enqueue status */
-	resp_fifo_enqueue(cdrom, cdrom->stat.raw);
+	status.error = error != ERR_NO_ERROR;
+	status.seek_error = error == ERR_SEEK_FAILED;
+	resp_fifo_enqueue(cdrom, status.raw);
 
 	/* Enqueue error if needed */
 	if (error != 0)
@@ -526,6 +528,7 @@ static void cmd_play(struct psx_cdrom *cdrom)
 	}
 	xa_reset(cdrom);
 	cdrom->play_track = cdrom_get_track_from_sector(cdrom->loc);
+	cdrom->stat.spindle_motor = 1;
 	cdrom->stat.state_bits = STATE_PLAY;
 	cdrom->reading = false;
 	cdrom->data_clock.enabled = true;
@@ -539,6 +542,7 @@ static void start_data_read(struct psx_cdrom *cdrom)
 	 * The target header is available then, even before the first data IRQ.
 	 */
 	cdrom->data_header_lsn = cdrom->loc;
+	cdrom->stat.spindle_motor = 1;
 	cdrom->stat.state_bits = STATE_READ;
 }
 
@@ -564,6 +568,60 @@ void cmd_readn(struct psx_cdrom *cdrom)
 	cdrom->data_clock.enabled = true;
 
 	/* Complete command */
+	cdrom->cmd.complete = true;
+}
+
+/* 08h: Stop -> INT3(stat), then INT2(stat) with the spindle off. */
+void cmd_stop(struct psx_cdrom *cdrom)
+{
+	int first_track;
+	struct msf start;
+
+	if (cdrom->drive_status == DRIVE_NO_DISC) {
+		cmd_handle_status(cdrom, ERR_CANNOT_RESPOND);
+		cdrom->cmd.complete = true;
+		return;
+	}
+
+	if (cdrom->cmd.step == 1) {
+		cdrom->stat.state_bits = STATE_NORMAL;
+		cdrom->reading = false;
+		cdrom->data_clock.enabled = false;
+		cdrom->data_header_lsn = -1;
+		xa_reset(cdrom);
+		cmd_handle_status(cdrom, ERR_NO_ERROR);
+		return;
+	}
+
+	cdrom->stat.spindle_motor = 0;
+	first_track = cdrom_get_first_track_num();
+	start = cdrom_get_msf_from_track(first_track);
+	cdrom->loc = cdrom_get_sector_from_msf(&start);
+	cdrom_update_subq(cdrom, first_track);
+	resp_fifo_enqueue(cdrom, cdrom->stat.raw);
+	cdrom->cmd.resp = INT2;
+	cdrom->cmd.complete = true;
+}
+
+/* 07h: MotorOn -> INT3(stat), INT2(stat), or INT5 if it is already on. */
+static void cmd_motor_on(struct psx_cdrom *cdrom)
+{
+	if (cdrom->cmd.step == 1) {
+		if (cdrom->drive_status == DRIVE_NO_DISC) {
+			cmd_handle_status(cdrom, ERR_CANNOT_RESPOND);
+			cdrom->cmd.complete = true;
+		} else if (cdrom->stat.spindle_motor) {
+			/* On hardware 20h also reports an already-spinning motor. */
+			cmd_handle_status(cdrom, ERR_WRONG_NUM_PARAMS);
+			cdrom->cmd.complete = true;
+		} else
+			cmd_handle_status(cdrom, ERR_NO_ERROR);
+		return;
+	}
+
+	cdrom->stat.spindle_motor = 1;
+	resp_fifo_enqueue(cdrom, cdrom->stat.raw);
+	cdrom->cmd.resp = INT2;
 	cdrom->cmd.complete = true;
 }
 
@@ -894,6 +952,7 @@ void cmd_seek(struct psx_cdrom *cdrom)
 	/* Handle first response */
 	if (cdrom->cmd.step == 1) {
 		cdrom->data_header_lsn = -1;
+		cdrom->stat.spindle_motor = 1;
 		cdrom->stat.state_bits = STATE_SEEK;
 		/* Send status */
 		cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -1127,6 +1186,19 @@ void cmd_read_toc(struct psx_cdrom *cdrom)
 	cdrom->cmd.complete = true;
 }
 
+/* Keep individual countdowns small enough for the float scheduler to
+ * subtract each CPU cycle, even for the long double-speed spindle stop.
+ */
+static void cmd_consume_stop_delay(struct psx_cdrom *cdrom)
+{
+	int cycles = cdrom->stop_delay_cycles;
+
+	if (cycles > CYCLES_2_STOP_SLICE)
+		cycles = CYCLES_2_STOP_SLICE;
+	cdrom->stop_delay_cycles -= cycles;
+	clock_consume(cycles);
+}
+
 void cmd_handle_timings(struct psx_cdrom *cdrom)
 {
 	/* Handle delay before first response */
@@ -1145,6 +1217,17 @@ void cmd_handle_timings(struct psx_cdrom *cdrom)
 
 	/* Handle further response timings based on code */
 	switch (cdrom->cmd.code) {
+	case 0x07:
+		clock_consume(CYCLES_2_MOTOR_ON);
+		break;
+	case 0x08:
+		if (cdrom->cmd.step == 1) {
+			cdrom->stop_delay_cycles = !cdrom->stat.spindle_motor ?
+				CYCLES_2_STOP_PAUSED : cdrom->mode.speed ?
+				CYCLES_2_STOP_DOUBLE : CYCLES_2_STOP_SINGLE;
+			cmd_consume_stop_delay(cdrom);
+		}
+		break;
 	case 0x09:
 		/* Handle Pause timings based on speed */
 		clock_consume((cdrom->mode.speed == 0) ?
@@ -1204,6 +1287,13 @@ uint8_t psx_cdrom_readb(struct psx_cdrom *cdrom, address_t address)
 	return b;
 }
 
+static void psx_cdrom_check_irq(struct psx_cdrom *cdrom)
+{
+	/* HINTMSK masks individual bits of the encoded HINTSTS value. */
+	if (cdrom->int_flag.raw & cdrom->int_enable.bits)
+		cpu_interrupt(cdrom->irq);
+}
+
 void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 {
 	union int_flag_w int_flag_w;
@@ -1223,6 +1313,17 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 	case COMMAND:
 		/* Flag command transmission as busy */
 		cdrom->index_status.transmission_busy = 1;
+
+		/* Once Pause's ACK has cleared, Setloc can replace the
+		 * outstanding Pause completion. Do not mistake a delayed INT2
+		 * for the new Setloc's response or leave its parameters queued.
+		 */
+		if (b == 0x02 && cdrom->cmd.code == 0x09 &&
+		    cdrom->cmd.step == 2 && !cdrom->cmd.complete &&
+		    cdrom->int_flag.resp_received == INT0) {
+			cdrom->cmd.complete = true;
+			cdrom->cmd_clock.num_remaining_cycles = 0;
+		}
 
 		/* Set command to be executed and enable command clock */
 		cdrom->cmd.pending = b;
@@ -1254,6 +1355,7 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 	case INT_ENABLE_W:
 		/* Write interrupt enable register */
 		cdrom->int_enable.bits = bitops_getb(&b, 0, 5);
+		psx_cdrom_check_irq(cdrom);
 		break;
 	case INT_FLAG_RW:
 		/* Adapt data and save previous register */
@@ -1263,15 +1365,17 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 		if (int_flag_w.reset_param_fifo)
 			param_fifo_reset(cdrom);
 
-		/* Update interrupt bits */
+		/* Update interrupt bits. The current result stays readable after
+		 * acknowledging its interrupt, until replaced by the next result.
+		 */
+		if ((cdrom->int_flag.resp_received & int_flag_w.ack_int1_int7) &&
+			!(cdrom->int_flag.resp_received & ~int_flag_w.ack_int1_int7))
+			cdrom->replace_response = true;
 		cdrom->int_flag.resp_received &= ~int_flag_w.ack_int1_int7;
 		cdrom->int_flag.cmd_start &= ~int_flag_w.ack_int10;
 
 		/* Acknowledge interrupts */
 		if (int_flag_w.ack_int1_int7) {
-			/* Reset response FIFO */
-			resp_fifo_reset(cdrom);
-
 			/* Re-schedule command clock if needed */
 			if (!cdrom->cmd.complete || (cdrom->cmd.pending != 0))
 				cdrom->cmd_clock.enabled = true;
@@ -1390,7 +1494,11 @@ bool resp_fifo_enqueue(struct psx_cdrom *cdrom, uint8_t data)
 {
 	bool result;
 
-	/* Enqueue response FIFO */
+	/* Drop any unread bytes from the previous packet at publication. */
+	if (cdrom->replace_response) {
+		resp_fifo_reset(cdrom);
+		cdrom->replace_response = false;
+	}
 	result = fifo_enqueue(&cdrom->resp_fifo, data);
 	if (!result)
 		LOG_W("Could not enqueue response FIFO!\n");
@@ -1521,6 +1629,12 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 		case 0x06:
 			cmd_readn(cdrom);
 			break;
+		case 0x08:
+			cmd_stop(cdrom);
+			break;
+		case 0x07:
+			cmd_motor_on(cdrom);
+			break;
 		case 0x09:
 			cmd_pause(cdrom);
 			break;
@@ -1575,6 +1689,13 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 			break;
 		}
 
+	/* The drive consumes the whole argument packet for this command.
+	 * Bytes not used by the handler must not become the next command's
+	 * leading arguments.
+	 */
+	if (cdrom->cmd.step == 1)
+		param_fifo_reset(cdrom);
+
 	/* The busy flag is reset once the first response has been pushed to the
 	FIFO and if previous interrupt has already been acknowledged. */
 	if ((cdrom->cmd.step == 1) && (cdrom->int_flag.resp_received == INT0))
@@ -1589,7 +1710,6 @@ void psx_cdrom_execute_cmd(struct psx_cdrom *cdrom)
 
 void psx_cdrom_cmd_tick(struct psx_cdrom *cdrom)
 {
-	int int_index;
 
 	/* Transfer command to main loop if required */
 	if (cdrom->cmd.complete && (cdrom->cmd.pending != 0)) {
@@ -1606,6 +1726,11 @@ void psx_cdrom_cmd_tick(struct psx_cdrom *cdrom)
 		return;
 	}
 
+	if (cdrom->stop_delay_cycles) {
+		cmd_consume_stop_delay(cdrom);
+		return;
+	}
+
 	/* Execute current command */
 	psx_cdrom_execute_cmd(cdrom);
 
@@ -1615,10 +1740,7 @@ void psx_cdrom_cmd_tick(struct psx_cdrom *cdrom)
 		cdrom->int_flag.resp_received = cdrom->cmd.resp;
 		cdrom->cmd.resp = INT0;
 
-		/* Interrupt CPU if interrupt is enabled */
-		int_index = cdrom->int_flag.resp_received - 1;
-		if (cdrom->int_enable.bits & (1 << int_index))
-			cpu_interrupt(cdrom->irq);
+		psx_cdrom_check_irq(cdrom);
 	}
 }
 
@@ -1693,8 +1815,7 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 			cdrom->stat.state_bits = STATE_NORMAL;
 			resp_fifo_enqueue(cdrom, cdrom->stat.raw);
 			cdrom->int_flag.resp_received = INT4;
-			if (cdrom->int_enable.bits & (1 << (INT4 - 1)))
-				cpu_interrupt(cdrom->irq);
+			psx_cdrom_check_irq(cdrom);
 		} else
 			cdda_decode_sector(cdrom, sector);
 		return;
@@ -1718,9 +1839,7 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	/* Transfer response to register */
 	cdrom->int_flag.resp_received = INT1;
 
-	/* Interrupt CPU if INT1 is enabled */
-	if (cdrom->int_enable.bits & (1 << (INT1 - 1)))
-		cpu_interrupt(cdrom->irq);
+	psx_cdrom_check_irq(cdrom);
 }
 
 bool psx_cdrom_init(struct controller_instance *instance)
@@ -1834,11 +1953,13 @@ void psx_cdrom_reset(struct controller_instance *instance)
 	cdrom->reading = false;
 
 	/* Reset FIFOs */
+	cdrom->replace_response = false;
 	resp_fifo_reset(cdrom);
 	param_fifo_reset(cdrom);
 	data_fifo_reset(cdrom);
 
 	/* Reset command state */
+	cdrom->stop_delay_cycles = 0;
 	cdrom->cmd.code = 0;
 	cdrom->cmd.resp = INT0;
 	cdrom->cmd.step = 0;

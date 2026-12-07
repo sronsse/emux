@@ -1592,6 +1592,19 @@ void cmd_monochrome_4p_poly(struct gpu *gpu, bool opaque)
 	gpu->fifo.cmd_in_progress = false;
 }
 
+/* A textured polygon selects a texture page for subsequent primitives.
+ * Keep the drawing and dithering flags set by E1 unchanged.
+ */
+static void gpu_set_polygon_texture_page(struct gpu *gpu,
+	const struct tex_page_attr *page)
+{
+	gpu->stat.tex_page_x_base = page->x_base;
+	gpu->stat.tex_page_y_base = page->y_base;
+	gpu->stat.semi_transparency = page->semi_transparency;
+	gpu->stat.tex_page_colors = page->colors;
+	gpu->stat.tex_disable = gpu->tex_disable && page->tex_disable;
+}
+
 /* GP0(24h) - Textured three-point polygon, opaque, texture-blending
    GP0(25h) - Textured three-point polygon, opaque, raw-texture
    GP0(26h) - Textured three-point polygon, semi-transparent, texture-blending
@@ -1622,6 +1635,7 @@ void cmd_textured_3p_poly(struct gpu *gpu, bool opaque, bool raw)
 	render_data.textured = true;
 	render_data.raw = raw;
 	render_data.dithering = (gpu->stat.dither && !raw);
+	gpu_set_polygon_texture_page(gpu, &cmd.tex_page);
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -1681,6 +1695,7 @@ void cmd_textured_4p_poly(struct gpu *gpu, bool opaque, bool raw)
 	render_data.textured = true;
 	render_data.raw = raw;
 	render_data.dithering = (gpu->stat.dither && !raw);
+	gpu_set_polygon_texture_page(gpu, &cmd.tex_page);
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -1858,6 +1873,7 @@ void cmd_shaded_textured_3p_poly(struct gpu *gpu, bool opaque, bool raw)
 	render_data.textured = true;
 	render_data.raw = raw;
 	render_data.dithering = gpu->stat.dither && !raw;
+	gpu_set_polygon_texture_page(gpu, &cmd.tex_page);
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -1915,6 +1931,7 @@ void cmd_shaded_textured_4p_poly(struct gpu *gpu, bool opaque, bool raw)
 	render_data.textured = true;
 	render_data.raw = raw;
 	render_data.dithering = gpu->stat.dither && !raw;
+	gpu_set_polygon_texture_page(gpu, &cmd.tex_page);
 	render_data.tex_page_x = cmd.tex_page.x_base;
 	render_data.tex_page_y = cmd.tex_page.y_base;
 	render_data.tex_page_colors = cmd.tex_page.colors;
@@ -2555,9 +2572,9 @@ void cmd_copy_rect_vram_to_vram(struct gpu *gpu)
 	Xsiz = ((Xsiz - 1) AND 3FFh) + 1 range 1..400h
 	Ysiz = ((Ysiz - 1) AND 1FFh) + 1 range 1..200h */
 	src_x = cmd.src.x_coord & 0x3FF;
-	src_y = cmd.src.y_coord % 0x1FF;
+	src_y = cmd.src.y_coord & 0x1FF;
 	dest_x = cmd.dest.x_coord & 0x3FF;
-	dest_y = cmd.dest.y_coord % 0x1FF;
+	dest_y = cmd.dest.y_coord & 0x1FF;
 	w = ((cmd.dimensions.width - 1) & 0x3FF) + 1;
 	h = ((cmd.dimensions.height - 1) & 0x1FF) + 1;
 
@@ -2628,7 +2645,7 @@ void cmd_copy_rect_cpu_to_vram(struct gpu *gpu)
 		Xsiz = ((Xsiz - 1) AND 3FFh) + 1 range 1..400h
 		Ysiz = ((Ysiz - 1) AND 1FFh) + 1 range 1..200h */
 		x = cmd.xy.x_coord & 0x3FF;
-		y = cmd.xy.y_coord % 0x1FF;
+		y = cmd.xy.y_coord & 0x1FF;
 		w = ((cmd.dimensions.width - 1) & 0x3FF) + 1;
 		h = ((cmd.dimensions.height - 1) & 0x1FF) + 1;
 
@@ -2714,7 +2731,7 @@ void cmd_copy_rect_vram_to_cpu(struct gpu *gpu)
 	Xsiz = ((Xsiz - 1) AND 3FFh) + 1 range 1..400h
 	Ysiz = ((Ysiz - 1) AND 1FFh) + 1 range 1..200h */
 	x = cmd.xy.x_coord & 0x3FF;
-	y = cmd.xy.y_coord % 0x1FF;
+	y = cmd.xy.y_coord & 0x1FF;
 	w = ((cmd.dimensions.width - 1) & 0x3FF) + 1;
 	h = ((cmd.dimensions.height - 1) & 0x1FF) + 1;
 

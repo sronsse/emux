@@ -101,6 +101,63 @@ static void test_mdec_output_is_asynchronous(void)
 		(MASTER_FLAG | FLAG(1)));
 }
 
+static uint32_t gpu_word;
+
+static void gpu_write(dma_channel_data_t *data, uint32_t word)
+{
+	(void)data;
+	gpu_word = word;
+}
+
+static void test_gpu_linked_list(void)
+{
+	struct resource area = MEM("ram", 0, 0x100, 0x13f);
+	struct resource gpu_channel = DMA("gpu", 2);
+	struct dma_ops ops = { .writel = gpu_write };
+	struct dma_channel channel = { .res = &gpu_channel, .ops = &ops };
+	uint8_t ram[64] = {0};
+	struct region memory = { .area = &area, .mops = &ram_mops, .data = ram };
+	unsigned int before = irq_count;
+
+	memory_region_add(&memory);
+	dma_channel_add(&channel);
+	writel(DPCR, 8u << (2 * 4));
+	writel(DICR, 0x7f000000u);
+	writel(DICR, MASTER_ENABLE | ENABLE(2));
+
+	/* A two-node cycle yields between packets, stays busy, and can
+	 * be aborted by the guest without a fabricated completion IRQ. */
+	memory_writel(0, 0x104, 0x100);
+	memory_writel(0, 0x100, 0x104);
+	writel(MADR(2), 0x100);
+	writel(CHCR(2), 0x01000401);
+	assert(!halted);
+	current_clock->tick(current_clock->data);
+	assert(readl(MADR(2)) == 0x104 && !halted);
+	current_clock->tick(current_clock->data);
+	assert(readl(MADR(2)) == 0x100 && (readl(CHCR(2)) & 0x01000000));
+	assert(irq_count == before);
+	writel(CHCR(2), 0x00000401);
+	current_clock->tick(current_clock->data);
+	assert(!current_clock->enabled && irq_count == before);
+
+	/* Packet links and initial address ignore nominal low byte bits;
+	 * the end marker must follow the final packet's payload. */
+	memory_writel(0, 0x01ffffff, 0x108);
+	memory_writel(0, 0xe1001234, 0x10c);
+	writel(MADR(2), 0x10b);
+	writel(CHCR(2), 0x01000401);
+	assert(!halted);
+	current_clock->tick(current_clock->data);
+	assert(gpu_word == 0xe1001234 && irq_count == before);
+	current_clock->tick(current_clock->data);
+	assert(!(readl(CHCR(2)) & 0x01000000));
+	assert(!halted && irq_count == before + 1);
+
+	dma_channel_remove(&channel);
+	memory_region_remove(&memory);
+}
+
 int main(void)
 {
 	struct resource resources[] = {
@@ -145,6 +202,7 @@ int main(void)
 	assert(regs->mops->readw(regs->data, DICR + 2) == 0x8090);
 	assert(readl(0x78) == 0);
 	test_mdec_output_is_asynchronous();
+	test_gpu_linked_list();
 	memory_region_remove_all();
 	controller->deinit(&instance);
 	return 0;

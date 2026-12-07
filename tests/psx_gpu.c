@@ -163,6 +163,54 @@ int main(void)
 	assert(read_pixel(73, 11) == 1);
 	assert(read_pixel(78, 16) == 1);
 
+
+	/* Broken Sword uploads its 256-color palette to the final row of
+	 * VRAM. Y=511 is valid; it must not overwrite row zero.
+	 */
+	gp0(0xa0000000);
+	gp0(XY(640, 511));
+	gp0(XY(2, 1));
+	gp0(0x03e00000);
+	assert(read_pixel(641, 0) == 0);
+	assert(read_pixel(641, 511) == 0x03e0);
+	assert(read_pixel(641, 1023) == 0x03e0);
+
+	/* Draw a raw 4-bit sprite using color index 1 in that palette. */
+	gp0(0xa0000000);
+	gp0(XY(128, 0));
+	gp0(XY(1, 1));
+	gp0(1);
+	gp0(0xe1000002);
+	gp0(0x65000000);
+	gp0(XY(120, 160));
+	gp0((40u | (511u << 6)) << 16);
+	gp0(XY(1, 1));
+	assert(read_pixel(120, 160) == 0x03e0);
+
+	/* Both VRAM-to-VRAM origins use the same nine-bit mask. */
+	gp0(0x80000000);
+	gp0(XY(641, 511));
+	gp0(XY(650, 1));
+	gp0(XY(1, 1));
+	assert(read_pixel(650, 1) == 0x03e0);
+	gp0(0x80000000);
+	gp0(XY(650, 1));
+	gp0(XY(650, 511));
+	gp0(XY(1, 1));
+	assert(read_pixel(650, 0) == 0);
+	assert(read_pixel(650, 511) == 0x03e0);
+
+
+	/* Textured polygon page selection persists for the next sprite. */
+	gp0(0xe1000002);
+	textured_triangle(XY(195, 10), XY(200, 10), XY(195, 15), 0, 0, 0);
+	assert((memory_readl(0, 4) & 0x1ff) == 0x101);
+	gp0(0x65000000);
+	gp0(XY(200, 160));
+	gp0(0);
+	gp0(XY(1, 1));
+	assert(read_pixel(200, 160) == 1);
+
 	clock_remove_all();
 	memory_region_remove_all();
 	dma_channel_remove_all();

@@ -18,8 +18,10 @@
 #define SEEKING		0x40
 
 static struct region *regs;
+#ifndef TEST_CDROM_SCHEDULER
 static struct clock *cmd_clock;
 static struct clock *data_clock;
+#endif
 static unsigned int irqs;
 static int audio_fixture;
 static bool bad_subq;
@@ -28,7 +30,6 @@ static int last_track = 1;
 static struct psx_cd_audio audio;
 
 struct list_link *controllers;
-struct clock *current_clock;
 
 static void discard_log(enum log_level level, const char *fmt, ...)
 {
@@ -38,6 +39,9 @@ static void discard_log(enum log_level level, const char *fmt, ...)
 
 log_print_t log_cb = discard_log;
 
+#ifndef TEST_CDROM_SCHEDULER
+struct clock *current_clock;
+
 void clock_add(struct clock *clock)
 {
 	if (!cmd_clock)
@@ -46,6 +50,7 @@ void clock_add(struct clock *clock)
 		data_clock = clock;
 	clock->div = 1;
 }
+#endif
 
 void memory_region_add(struct region *region) { regs = region; }
 void dma_channel_add(struct dma_channel *channel) { (void)channel; }
@@ -141,6 +146,7 @@ static uint8_t readb(unsigned int reg)
 	return regs->mops->readb(regs->data, reg);
 }
 
+#ifndef TEST_CDROM_SCHEDULER
 static void tick(void)
 {
 	assert(cmd_clock->enabled);
@@ -167,6 +173,35 @@ static void get_td_parameter(uint8_t track)
 	writeb(REG_INDEX, 0);
 	writeb(2, track);
 	command(0x14);
+}
+
+static void test_setloc_after_pause_ack(void)
+{
+	/* An acknowledged Pause still has an INT2 scheduled. A new
+	 * Setloc must report its own INT3 and consume its address packet.
+	 */
+	command(0x06);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	ack();
+	command(0x09);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(readb(REG_RESPONSE) & 0x20);
+	ack();
+	writeb(REG_INDEX, 0);
+	writeb(2, 0);
+	writeb(2, 2);
+	writeb(2, 1);
+	/* Command startup should not publish the old Pause completion. */
+	writeb(REG_COMMAND, 0x02);
+	tick();
+	writeb(REG_INDEX, 1);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 0);
+	tick();
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	ack();
+	assert(readb(REG_INDEX) & 8);
 }
 
 static void test_get_td(void)
@@ -217,6 +252,121 @@ static void test_get_td(void)
 
 	assert(irqs == before + 6);
 	last_track = 1;
+}
+
+static void test_parameter_packet_consumed(void)
+{
+	/* An unconsumed argument must not be picked up by GetTD. */
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x7f);
+	command(0x01);
+	while (readb(REG_INDEX) & 0x20)
+		(void)readb(REG_RESPONSE);
+	assert(readb(REG_INDEX) & 0x08);
+	ack();
+	get_td_parameter(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	assert(readb(REG_RESPONSE) == 0x00);
+	assert(readb(REG_RESPONSE) == 0x02);
+	ack();
+}
+
+static void test_response_after_ack(void)
+{
+	/* Legacy libcd acknowledges before draining the result FIFO. */
+	command(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	ack();
+	assert(!(readb(REG_IRQ_FLAGS) & 7));
+	assert(readb(REG_INDEX) & 0x20);
+	assert(readb(REG_RESPONSE) & 2);
+	assert(!(readb(REG_INDEX) & 0x20));
+
+	/* A new result must replace a partially unread old packet. */
+	get_td_parameter(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	ack();
+	command(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	ack();
+	assert(readb(REG_RESPONSE) & 2);
+	assert(!(readb(REG_INDEX) & 0x20));
+}
+
+static void test_stop(void)
+{
+	command(0x06);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert((readb(REG_RESPONSE) & 0x22) == 0x22);
+	ack();
+
+	command(0x08);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert((readb(REG_RESPONSE) & 0xe2) == 0x02);
+	ack();
+	for (unsigned int i = 0; i < 16 && !
+		(readb(REG_IRQ_FLAGS) & 7); i++)
+		tick();
+	assert((readb(REG_IRQ_FLAGS) & 7) == 2);
+	assert(!(readb(REG_RESPONSE) & 0xe2));
+	ack();
+
+	command(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert(!(readb(REG_RESPONSE) & 0x02));
+	ack();
+
+	command(0x06);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert((readb(REG_RESPONSE) & 0x22) == 0x22);
+	ack();
+	command(0x09);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	(void)readb(REG_RESPONSE);
+	ack();
+	tick();
+	assert((readb(REG_IRQ_FLAGS) & 7) == 2);
+	assert(readb(REG_RESPONSE) & 0x02);
+	ack();
+}
+
+static void test_motor_on_irq_mask(void)
+{
+	unsigned int before = irqs;
+
+	/* 0x10 would enable an incorrect one-hot INT5, but it does not
+	 * match hardware's encoded INT5 (0x05). The drive is already spinning.
+	 */
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x10);
+	command(0x07);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(irqs == before);
+	assert((readb(REG_RESPONSE) & 3) == 3);
+	assert(readb(REG_RESPONSE) == 0x20);
+
+	/* Updating the mask can expose a response that is already pending. */
+	writeb(REG_IRQ_ENABLE, 0x01);
+	assert(irqs == before + 1);
+	ack();
+
+	/* Duke masks 0x07; this must still signal an INT5 error. */
+	writeb(REG_IRQ_ENABLE, 0x07);
+	command(0x07);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 5);
+	assert(irqs == before + 2);
+	assert((readb(REG_RESPONSE) & 3) == 3);
+	assert(readb(REG_RESPONSE) == 0x20);
+	ack();
+	writeb(REG_IRQ_ENABLE, 0x1f);
+
+	/* The command error bit must not carry over to a successful command. */
+	command(0x01);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 3);
+	assert((readb(REG_RESPONSE) & 3) == 2);
+	ack();
 }
 
 static void test_seek(uint8_t cmd)
@@ -458,6 +608,9 @@ int main(void)
 	writeb(REG_INDEX, 1);
 	writeb(REG_IRQ_ENABLE, 0x1f);
 	test_get_td();
+	test_motor_on_irq_mask();
+	test_response_after_ack();
+	test_parameter_packet_consumed();
 	test_seek(0x15);
 	test_seek(0x16);
 
@@ -489,6 +642,81 @@ int main(void)
 	test_xa_and_cdda();
 	test_seek_subq();
 	test_seek_pregap_subq();
+	controller->reset(&instance);
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
+	test_stop();
+	controller->reset(&instance);
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
+	test_setloc_after_pause_ack();
 	controller->deinit(&instance);
 	return 0;
 }
+#else
+/* Exercise the real scheduler, with a one-guest-cycle peer such as the CPU. */
+static void tick_cpu(void *unused)
+{
+	(void)unused;
+	clock_consume(1);
+}
+
+static void wait_for_first_irq(uint8_t code)
+{
+	unsigned int i;
+
+	for (i = 0; i < 100000 && !(readb(REG_IRQ_FLAGS) & 7); i++)
+		clock_tick_all(false);
+	assert((readb(REG_IRQ_FLAGS) & 7) == code);
+}
+
+int main(void)
+{
+	const unsigned int double_speed_stop_cycles = 0x018a6076;
+	struct resource resources[] = {
+		MEM("mem", 0, 0, 3), DMA("dma", 3), IRQ("irq", 2),
+		CLK("clk", 33868800)
+	};
+	struct controller_instance instance = {
+		.resources = resources, .num_resources = 4, .mach_data = &audio
+	};
+	struct list_link *link = controllers;
+	struct controller *controller = list_get_next(&link);
+	struct clock peer = {
+		.rate = 33868800, .enabled = true, .tick = tick_cpu
+	};
+	unsigned int i;
+
+	clock_add(&peer);
+	assert(controller && controller->init(&instance));
+	controller->reset(&instance);
+	clock_reset();
+	writeb(REG_INDEX, 1);
+	writeb(REG_IRQ_ENABLE, 0x1f);
+	writeb(REG_INDEX, 0);
+	writeb(2, 0x80); /* Set double speed. */
+	writeb(REG_COMMAND, 0x0e);
+	writeb(REG_INDEX, 1);
+	wait_for_first_irq(3);
+	(void)readb(REG_RESPONSE);
+	writeb(REG_IRQ_FLAGS, 7);
+
+	writeb(REG_INDEX, 0);
+	writeb(REG_COMMAND, 0x08);
+	writeb(REG_INDEX, 1);
+	wait_for_first_irq(3);
+	assert(readb(REG_RESPONSE) & 2);
+	writeb(REG_IRQ_FLAGS, 7);
+
+	for (i = 0; i < double_speed_stop_cycles - 1; i++)
+		clock_tick_all(false);
+	assert(!(readb(REG_IRQ_FLAGS) & 7));
+	clock_tick_all(false);
+	assert((readb(REG_IRQ_FLAGS) & 7) == 2);
+	assert(!(readb(REG_RESPONSE) & 2));
+
+	clock_remove_all();
+	controller->deinit(&instance);
+	return 0;
+}
+#endif

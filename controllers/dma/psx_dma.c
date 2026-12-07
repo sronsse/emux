@@ -160,6 +160,7 @@ static void psx_dma_reset(struct controller_instance *instance);
 static void psx_dma_deinit(struct controller_instance *instance);
 static uint32_t psx_dma_readl(struct psx_dma *psx_dma, address_t a);
 static void psx_dma_writel(struct psx_dma *psx_dma, uint32_t l, address_t a);
+static void psx_dma_gpu_link_packet(struct psx_dma *psx_dma);
 static void psx_dma_tick(struct psx_dma *psx_dma);
 static void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch);
 static void psx_dma_end_transfer(struct psx_dma *psx_dma, int ch);
@@ -277,6 +278,12 @@ void psx_dma_writel(struct psx_dma *psx_dma, uint32_t l, address_t a)
 	}
 }
 
+static bool psx_dma_halts_cpu(struct chcr *chcr, int ch)
+{
+	return !(ch == 1 && chcr->sync_mode == MODE_SYNC_TO_REQUESTS) &&
+		!(ch == 2 && chcr->sync_mode == MODE_LINKED_LIST);
+}
+
 void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch)
 {
 	struct chcr *chcr;
@@ -301,7 +308,7 @@ void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch)
 	 * still moved in bulk and completion uses the DMA clock as usual.
 	 */
 	psx_dma->clock.enabled = true;
-	if (ch != 1 || chcr->sync_mode != MODE_SYNC_TO_REQUESTS)
+	if (psx_dma_halts_cpu(chcr, ch))
 		cpu_halt(true);
 }
 
@@ -498,10 +505,50 @@ void psx_dma_mode_2(struct psx_dma *psx_dma, int ch)
 	psx_dma->channels[ch].active = false;
 }
 
+/* GPU linked lists are bus-arbitrated between packets. In particular,
+ * a cyclic chain must remain cancellable by the guest.
+ */
+void psx_dma_gpu_link_packet(struct psx_dma *psx_dma)
+{
+	struct madr *madr = &psx_dma->registers.madr2;
+	struct chcr *chcr = &psx_dma->registers.chcr2;
+	address_t address = madr->address & 0x00fffffc;
+	uint32_t header, word;
+	unsigned int count, i;
+
+	if (madr->address & 0x00800000) {
+		psx_dma->channels[2].active = false;
+		return;
+	}
+
+	if (chcr->transfer_dir == TRANSFER_FROM_RAM)
+		header = memory_readl(psx_dma->bus_id, address);
+	else
+		header = dma_readl(2);
+	count = header >> 24;
+
+	for (i = 0; i < count; i++) {
+		address = (address + 4) & 0x00ffffff;
+		if (chcr->transfer_dir == TRANSFER_FROM_RAM) {
+			word = memory_readl(psx_dma->bus_id, address);
+			dma_writel(2, word);
+		} else {
+			word = dma_readl(2);
+			memory_writel(psx_dma->bus_id, word, address);
+		}
+	}
+
+	madr->address = header & 0x00ffffff;
+	clock_consume((count ? 15 : 10) + count);
+	if (madr->address & 0x00800000)
+		psx_dma->channels[2].active = false;
+}
+
 void psx_dma_tick(struct psx_dma *psx_dma)
 {
 	struct chcr *chcr;
 	bool busy;
+	bool halt = false;
 	int i;
 
 	/* Loop through all busy channels */
@@ -525,20 +572,24 @@ void psx_dma_tick(struct psx_dma *psx_dma)
 				psx_dma_mode_1(psx_dma, i);
 				break;
 			case MODE_LINKED_LIST:
-				psx_dma_mode_2(psx_dma, i);
+				if (i == 2)
+					psx_dma_gpu_link_packet(psx_dma);
+				else
+					psx_dma_mode_2(psx_dma, i);
 				break;
 			}
 
 			/* Save busy flag */
 			busy = true;
+			halt |= psx_dma_halts_cpu(chcr, i);
 		}
 	}
 
 	/* Disable main clock and unhalt CPU if no channel is busy */
-	if (!busy) {
+	if (!busy)
 		psx_dma->clock.enabled = false;
+	if (!halt)
 		cpu_halt(false);
-	}
 }
 
 bool psx_dma_init(struct controller_instance *instance)

@@ -197,6 +197,11 @@ check_PROGRAMS += test-psx-cdrom
 TESTS += test-psx-cdrom
 test_psx_cdrom_SOURCES = tests/psx_cdrom.c controllers/cdrom/psx_cdrom.c main/resource.c
 test_psx_cdrom_CPPFLAGS = -I$(srcdir)/include
+check_PROGRAMS += test-psx-cdrom-scheduler
+TESTS += test-psx-cdrom-scheduler
+test_psx_cdrom_scheduler_SOURCES = tests/psx_cdrom.c controllers/cdrom/psx_cdrom.c \
+	main/resource.c main/clock.c
+test_psx_cdrom_scheduler_CPPFLAGS = -I$(srcdir)/include -DTEST_CDROM_SCHEDULER
 endif
 if CONFIG_CONTROLLER_DMA_NES
 emux_SOURCES += controllers/dma/nes_sprite.c
