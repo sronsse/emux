@@ -1297,6 +1297,14 @@ void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle)
 	}
 }
 
+static inline int16_t ray_coord(uint64_t fixed)
+{
+	/* Keep the GP0 vertex sign until after the drawing offset is added. */
+	unsigned int coord = (fixed >> 32) & 0x7ff;
+
+	return (int16_t)((int)(coord & 0x3ff) - (int)(coord & 0x400));
+}
+
 void draw_ray(struct gpu *gpu, struct ray *ray)
 {
 	struct pixel pixel;
@@ -1389,8 +1397,8 @@ void draw_ray(struct gpu *gpu, struct ray *ray)
 		/* Only draw pixel if drawing is allowed */
 		if (draw_allowed(gpu, y)) {
 			/* Build and draw pixel */
-			pixel.x = (x >> 32) & 0x7FF;
-			pixel.y = (y >> 32) & 0x7FF;
+			pixel.x = ray_coord(x);
+			pixel.y = ray_coord(y);
 			pixel.c.r = (r >> 12);
 			pixel.c.g = (g >> 12);
 			pixel.c.b = (b >> 12);

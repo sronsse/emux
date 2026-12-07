@@ -211,6 +211,17 @@ int main(void)
 	gp0(XY(1, 1));
 	assert(read_pixel(200, 160) == 1);
 
+	/* Model-space line vertices can be negative before an E5 offset.
+	 * Draw a red diagonal crossing the model origin.
+	 */
+	gp0(0xe5000000 | 256u | (120u << 11));
+	gp0(0x400000ff);
+	gp0(XY((-10 & 0x7ff), (-10 & 0x7ff)));
+	gp0(XY(2, 2));
+	assert(read_pixel(250, 114) == 0x001f);
+	assert(read_pixel(257, 121) == 0x001f);
+	gp0(0xe5000000);
+
 	clock_remove_all();
 	memory_region_remove_all();
 	dma_channel_remove_all();
