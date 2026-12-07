@@ -11,6 +11,63 @@ struct joy_data {
 	Uint8 hat;
 };
 
+/* Only the first mapped host controller drives the virtual PlayStation pad. */
+static SDL_GameController *gamepad;
+
+static void gamepad_open(int index)
+{
+	if (!gamepad && SDL_IsGameController(index))
+		gamepad = SDL_GameControllerOpen(index);
+}
+
+static void gamepad_close(void)
+{
+	if (!gamepad)
+		return;
+	SDL_GameControllerClose(gamepad);
+	gamepad = NULL;
+	for (enum gamepad_control control = GAMEPAD_RX;
+		control < GAMEPAD_CONTROL_COUNT; control++)
+		input_report_gamepad(control, 0);
+}
+
+static bool gamepad_matches(SDL_JoystickID id)
+{
+	return gamepad && SDL_JoystickInstanceID(
+		SDL_GameControllerGetJoystick(gamepad)) == id;
+}
+
+static void gamepad_axis(const SDL_ControllerAxisEvent *event)
+{
+	static const enum gamepad_control axes[] = {
+		GAMEPAD_LX, GAMEPAD_LY, GAMEPAD_RX, GAMEPAD_RY,
+		GAMEPAD_L2, GAMEPAD_R2
+	};
+	int16_t value = event->value;
+
+	if (event->axis >= ARRAY_SIZE(axes) || !gamepad_matches(event->which))
+		return;
+	if (event->axis >= SDL_CONTROLLER_AXIS_TRIGGERLEFT)
+		value = value > 16384;
+	input_report_gamepad(axes[event->axis], value);
+}
+
+static void gamepad_button(const SDL_ControllerButtonEvent *event)
+{
+	static const enum gamepad_control buttons[] = {
+		GAMEPAD_SOUTH, GAMEPAD_EAST, GAMEPAD_WEST, GAMEPAD_NORTH,
+		GAMEPAD_SELECT, GAMEPAD_CONTROL_COUNT, GAMEPAD_START,
+		GAMEPAD_L3, GAMEPAD_R3, GAMEPAD_L1, GAMEPAD_R1,
+		GAMEPAD_UP, GAMEPAD_DOWN, GAMEPAD_LEFT, GAMEPAD_RIGHT
+	};
+
+	if (event->button >= ARRAY_SIZE(buttons) ||
+		buttons[event->button] == GAMEPAD_CONTROL_COUNT ||
+		!gamepad_matches(event->which))
+		return;
+	input_report_gamepad(buttons[event->button], event->state == SDL_PRESSED);
+}
+
 static bool sdl_init(struct input_frontend *fe, window_t *window);
 static void sdl_update(struct input_frontend *fe);
 static void sdl_deinit(struct input_frontend *fe);
@@ -89,23 +146,26 @@ void joy_hat_event(struct list_link *joysticks, SDL_JoyHatEvent *e)
 	struct input_event event;
 	struct joy_data *joy_data = NULL;
 	bool down;
-	int i;
+	int device_code;
 
 	/* Fill event information */
 	event.device = DEVICE_JOY_HAT;
 
-	/* Skip to detected joystick */
-	for (i = 0; i <= e->which; i++)
-		joy_data = list_get_next(&joysticks);
+	/* SDL events contain an instance ID, not a list index. Raw devices
+	 * hot-plugged after initialization may not have a list entry. */
+	while ((joy_data = list_get_next(&joysticks)) && joy_data->id != e->which)
+		;
+	if (!joy_data)
+		return;
 
-	/* Set device */
-	event.code = (e->which & JOY_HAT_DEV_MASK) << JOY_HAT_DEV_SHIFT;
+	/* Preserve the device part for each changed direction. */
+	device_code = (e->which & JOY_HAT_DEV_MASK) << JOY_HAT_DEV_SHIFT;
 
 	/* Report hat up if needed */
 	if ((joy_data->hat & SDL_HAT_UP) != (e->value & SDL_HAT_UP)) {
 		down = (e->value & SDL_HAT_UP);
 		event.type = down ? EVENT_BUTTON_DOWN : EVENT_BUTTON_UP;
-		event.code |= JOY_HAT_UP;
+		event.code = device_code | JOY_HAT_UP;
 		input_report(&event);
 	}
 
@@ -113,7 +173,7 @@ void joy_hat_event(struct list_link *joysticks, SDL_JoyHatEvent *e)
 	if ((joy_data->hat & SDL_HAT_RIGHT) != (e->value & SDL_HAT_RIGHT)) {
 		down = (e->value & SDL_HAT_RIGHT);
 		event.type = down ? EVENT_BUTTON_DOWN : EVENT_BUTTON_UP;
-		event.code |= JOY_HAT_RIGHT;
+		event.code = device_code | JOY_HAT_RIGHT;
 		input_report(&event);
 	}
 
@@ -121,7 +181,7 @@ void joy_hat_event(struct list_link *joysticks, SDL_JoyHatEvent *e)
 	if ((joy_data->hat & SDL_HAT_DOWN) != (e->value & SDL_HAT_DOWN)) {
 		down = (e->value & SDL_HAT_DOWN);
 		event.type = down ? EVENT_BUTTON_DOWN : EVENT_BUTTON_UP;
-		event.code |= JOY_HAT_DOWN;
+		event.code = device_code | JOY_HAT_DOWN;
 		input_report(&event);
 	}
 
@@ -129,7 +189,7 @@ void joy_hat_event(struct list_link *joysticks, SDL_JoyHatEvent *e)
 	if ((joy_data->hat & SDL_HAT_LEFT) != (e->value & SDL_HAT_LEFT)) {
 		down = (e->value & SDL_HAT_LEFT);
 		event.type = down ? EVENT_BUTTON_DOWN : EVENT_BUTTON_UP;
-		event.code |= JOY_HAT_LEFT;
+		event.code = device_code | JOY_HAT_LEFT;
 		input_report(&event);
 	}
 
@@ -158,7 +218,7 @@ bool sdl_init(struct input_frontend *fe, window_t *UNUSED(window))
 	int i;
 
 	/* Initialize SDL joystick subsystem */
-	if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) < 0) {
+	if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) < 0) {
 		LOG_W("Could not initialize SDL joystick subsystem!\n");
 		return true;
 	}
@@ -169,6 +229,7 @@ bool sdl_init(struct input_frontend *fe, window_t *UNUSED(window))
 	/* Open joystick handles */
 	num = SDL_NumJoysticks();
 	for (i = 0; i < num; i++) {
+		gamepad_open(i);
 		joy_data = calloc(1, sizeof(struct joy_data));
 		joy_data->joystick = SDL_JoystickOpen(i);
 		joy_data->id = SDL_JoystickInstanceID(joy_data->joystick);
@@ -205,6 +266,23 @@ void sdl_update(struct input_frontend *fe)
 		case SDL_JOYHATMOTION:
 			joy_hat_event(joysticks, &e.jhat);
 			break;
+		case SDL_CONTROLLERDEVICEADDED:
+			gamepad_open(e.cdevice.which);
+			break;
+		case SDL_CONTROLLERDEVICEREMOVED:
+			if (gamepad_matches(e.cdevice.which)) {
+				gamepad_close();
+				for (int i = 0; i < SDL_NumJoysticks(); i++)
+					gamepad_open(i);
+			}
+			break;
+		case SDL_CONTROLLERAXISMOTION:
+			gamepad_axis(&e.caxis);
+			break;
+		case SDL_CONTROLLERBUTTONDOWN:
+		case SDL_CONTROLLERBUTTONUP:
+			gamepad_button(&e.cbutton);
+			break;
 		case SDL_QUIT:
 			quit_event();
 			break;
@@ -228,7 +306,8 @@ void sdl_deinit(struct input_frontend *fe)
 	list_remove_all(&joysticks);
 	fe->priv_data = NULL;
 
-	SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+	gamepad_close();
+	SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 }
 
 INPUT_START(sdl)

@@ -4,6 +4,7 @@
 #include <cpu.h>
 #include <memory.h>
 #include <input.h>
+#include <psx_pad.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,9 +35,12 @@ static void tick(unsigned int n)
 		clock_tick_all(false);
 }
 
+static struct input_config *sticks;
+
 void input_register(struct input_config *config, bool restore)
 {
-	(void)config;
+	if (config->name && !strcmp(config->name, "psx_dualshock_sticks"))
+		sticks = config;
 	(void)restore;
 }
 
@@ -133,6 +137,69 @@ static void test_controller_packet(struct controller_instance *psx)
 	assert(pad_irqs == 2);
 	allow_pad_irqs = false;
 	memory_writew(0, 0x10, 0x0a);
+	pad->deinit(&instance);
+}
+
+static void pad_packet(const uint8_t *request, const uint8_t *response, size_t bytes)
+{
+	memory_writew(0, 3, 0x0a);
+	for (size_t i = 0; i < bytes; i++)
+		assert(transfer(request[i]) == response[i]);
+	memory_writew(0, 0, 0x0a);
+}
+
+static void test_analog_packet(struct controller_instance *psx)
+{
+	struct resource resources[] = { PORT("port", 1, 1) };
+	struct controller_instance instance = {
+		.controller_name = "psx_dualshock",
+		.resources = resources,
+		.num_resources = 1,
+		.mach_data = psx
+	};
+	struct controller *pad = find_controller("psx_dualshock");
+	const uint8_t enter[] = {1, 0x43, 0, 1, 0};
+	const uint8_t digital[] = {0xff, 0x41, 0x5a, 0xff, 0xff};
+	const uint8_t enable[] = {1, 0x44, 0, 1, 3, 0, 0, 0, 0};
+	const uint8_t query[] = {1, 0x45, 0, 0, 0, 0, 0, 0, 0};
+	const uint8_t config[] = {0xff, 0xf3, 0x5a, 0, 0, 0, 0, 0, 0};
+	const uint8_t status[] = {0xff, 0xf3, 0x5a, 1, 2, 1, 2, 1, 0};
+	const uint8_t leave[] = {1, 0x43, 0, 0, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a};
+	const uint8_t poll[] = {1, 0x42, 0, 0, 0, 0, 0, 0, 0, 0};
+	uint8_t result[] = {0xff, 0x73, 0x5a, 0xff, 0xff, 128, 128, 128, 128, 0xff};
+
+	assert(pad && pad->init(&instance));
+	psx_pad_enable_analog(&instance);
+	pad->reset(&instance);
+	assert(sticks);
+	pad_packet(poll, digital, sizeof(digital));
+	pad_packet(enter, digital, sizeof(digital));
+	pad_packet(enable, config, sizeof(config));
+	pad_packet(query, status, sizeof(status));
+	pad_packet(leave, config, sizeof(config));
+	pad_packet(poll, result, sizeof(result));
+
+	/* Keyboard fallback moves two independent axes (RX, RY, LX, LY). */
+	sticks->callback(1, EVENT_BUTTON_DOWN, sticks->data);
+	sticks->callback(6, EVENT_BUTTON_DOWN, sticks->data);
+	result[5] = 255;
+	result[8] = 0;
+	pad_packet(poll, result, sizeof(result));
+	sticks->callback(1, EVENT_BUTTON_UP, sticks->data);
+	sticks->callback(6, EVENT_BUTTON_UP, sticks->data);
+	result[5] = result[8] = 128;
+	pad_packet(poll, result, sizeof(result));
+
+	/* Host axes retain intermediate magnitude and buttons are active-low. */
+	sticks->gamepad_callback(GAMEPAD_RX, -32768, sticks->data);
+	sticks->gamepad_callback(GAMEPAD_LX, 16384, sticks->data);
+	sticks->gamepad_callback(GAMEPAD_SOUTH, 1, sticks->data);
+	result[4] = 0xbf;
+	result[5] = 0;
+	result[7] = 192;
+	pad_packet(poll, result, sizeof(result));
+	pad->reset(&instance);
+	pad_packet(poll, digital, sizeof(digital));
 	pad->deinit(&instance);
 }
 
@@ -268,6 +335,15 @@ int main(void)
 	assert(memory_readb(0, 0) == 0xff);
 
 	test_controller_packet(&instance);
+	clock_remove_all();
+	memory_region_remove_all();
+	controller->deinit(&instance);
+	assert(controller->init(&instance));
+	controller->reset(&instance);
+	clock_reset();
+	memory_writew(0, 3u << 2, 8);
+	memory_writew(0, 20, 0x0e);
+	test_analog_packet(&instance);
 	clock_remove_all();
 	memory_region_remove_all();
 	controller->deinit(&instance);

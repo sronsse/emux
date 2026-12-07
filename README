@@ -121,6 +121,13 @@ RUNNING EMUX
   Certain machines also have a subset of options. These are displayed below the
   main ones described above.
 
+  PlayStation uses a digital controller by default. Add --psx-analog to
+  expose a DualShock-compatible controller on port 1. A controller mapped
+  by SDL supplies both sticks and buttons. Without one, use F/H and T/G
+  for the left stick, J/L and K/M for the right stick, and the arrow keys
+  for the D-pad. Guest vibration mapping is accepted; host rumble output
+  is not implemented.
+
   For PlayStation BIN/CUE images opened with --cdrom=cdio, a matching SBI
   sidecar (e.g. game.sbi next to game.cue) preserves disc-specific invalid
   SubQ positions. Keep the sidecar with its matching disc revision.

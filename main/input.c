@@ -743,6 +743,16 @@ void input_report(struct input_event *event)
 		}
 }
 
+void input_report_gamepad(enum gamepad_control control, int16_t value)
+{
+	struct list_link *link = configs;
+	struct input_config *config;
+
+	while ((config = list_get_next(&link)))
+		if (config->gamepad_callback)
+			config->gamepad_callback(control, value, config->data);
+}
+
 void input_register(struct input_config *config, bool restore)
 {
 	struct input_desc *descs;

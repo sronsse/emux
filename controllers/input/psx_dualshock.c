@@ -1,6 +1,8 @@
 #include <clock.h>
 #include <controller.h>
 #include <input.h>
+#include <psx_pad.h>
+#include <string.h>
 #ifdef __LIBRETRO__
 #include <libretro.h>
 #endif
@@ -11,7 +13,18 @@ struct psx_dualshock {
 	uint8_t counter;
 	bool active;
 	bool address_seen;
-	bool read_buttons;
+	bool analog_pad;
+	bool analog_mode;
+	bool config_mode;
+	uint8_t command;
+	uint8_t length;
+	uint8_t reply[6];
+	uint8_t rumble_map[6];
+	uint8_t physical_stick[4];
+	uint16_t physical_buttons;
+	uint8_t stick[4]; /* Right X/Y, then left X/Y. */
+	uint8_t keys;
+	struct input_config stick_config;
 	uint16_t state;
 	struct input_config input_config;
 };
@@ -61,40 +74,136 @@ static struct input_desc input_descs[] = {
 #endif
 };
 
+#ifndef __LIBRETRO__
+/* Keyboard fallback for the analog axes; the arrows remain the D-pad. */
+static struct input_desc stick_descs[] = {
+	{ "Right stick left", DEVICE_KEYBOARD, KEY_j },
+	{ "Right stick right", DEVICE_KEYBOARD, KEY_l },
+	{ "Right stick up", DEVICE_KEYBOARD, KEY_k },
+	{ "Right stick down", DEVICE_KEYBOARD, KEY_m },
+	{ "Left stick left", DEVICE_KEYBOARD, KEY_f },
+	{ "Left stick right", DEVICE_KEYBOARD, KEY_h },
+	{ "Left stick up", DEVICE_KEYBOARD, KEY_t },
+	{ "Left stick down", DEVICE_KEYBOARD, KEY_g }
+};
+
+static void psx_update_axis(struct psx_dualshock *ds, unsigned int axis)
+{
+	unsigned int directions = (ds->keys >> (axis * 2)) & 3;
+
+	ds->stick[axis] = directions == 1 ? 0 : directions == 2 ? 255 :
+		directions == 3 ? 128 : ds->physical_stick[axis];
+}
+
+static void psx_gamepad_event(enum gamepad_control control, int16_t value,
+	input_data_t *data)
+{
+	struct psx_dualshock *ds = data;
+
+	if (control <= GAMEPAD_LY) {
+		ds->physical_stick[control] = ((int)value + 32768) >> 8;
+		psx_update_axis(ds, control);
+	} else {
+		unsigned int button = 1u << (control - GAMEPAD_SELECT);
+
+		if (value)
+			ds->physical_buttons &= ~button;
+		else
+			ds->physical_buttons |= button;
+	}
+}
+
+static void psx_stick_event(int id, enum input_type type, input_data_t *data)
+{
+	struct psx_dualshock *ds = data;
+	unsigned int axis = id / 2;
+
+	if (type == EVENT_BUTTON_DOWN)
+		ds->keys |= 1u << id;
+	else
+		ds->keys &= ~(1u << id);
+	psx_update_axis(ds, axis);
+}
+#endif
+
+static void psx_dualshock_command(struct psx_dualshock *ds, uint8_t command)
+{
+	bool config = ds->config_mode;
+
+	ds->command = command;
+	ds->length = config || ds->analog_mode ? 9 : 5;
+	memset(ds->reply, 0, sizeof(ds->reply));
+
+	switch (command) {
+	case 0x42:
+	case 0x43:
+		if (command == 0x43 && !ds->analog_pad)
+			break;
+		if (!(config && command == 0x43)) {
+			ds->reply[0] = ds->state & ds->physical_buttons;
+			ds->reply[1] = (ds->state & ds->physical_buttons) >> 8;
+			memcpy(&ds->reply[2], ds->stick, sizeof(ds->stick));
+		}
+		return;
+	case 0x44: /* Select analog/digital mode. */
+	case 0x46: /* Query actuator capabilities. */
+	case 0x48:
+	case 0x4c: /* Query mode identifier. */
+		if (config)
+			return;
+		break;
+	case 0x45: /* Query controller capabilities and current mode. */
+		if (config) {
+			ds->reply[0] = 1;
+			ds->reply[1] = 2;
+			ds->reply[2] = ds->analog_mode;
+			ds->reply[3] = 2;
+			ds->reply[4] = 1;
+			return;
+		}
+		break;
+	case 0x47:
+		if (config) {
+			ds->reply[2] = 2;
+			ds->reply[4] = 1;
+			return;
+		}
+		break;
+	case 0x4d:
+		if (config) {
+			memcpy(ds->reply, ds->rumble_map, sizeof(ds->reply));
+			return;
+		}
+		break;
+	}
+
+	/* The ID is already on the wire. Do not ACK an unsupported command. */
+	ds->length = 2;
+}
+
 bool psx_dualshock_send(struct psx_peripheral *peripheral, uint8_t *data)
 {
 	struct psx_dualshock *ds = peripheral->priv_data;
 
-	/* Fill data based on current counter if active (and increment it) */
-	if (ds->active)
-		switch (ds->counter++) {
-		case 0:
-			/* Fill with Hi-Z (unused byte) */
-			*data = 0xFF;
-			break;
-		case 1:
-			/* Fill with idlo */
-			*data = 0x41;
-			/* The ID shifts out while the command is received. A digital
-			 * pad does not ACK unimplemented commands. */
-			ds->active = ds->read_buttons;
-			break;
-		case 2:
-			/* Fill with idhi */
-			*data = 0x5A;
-			break;
-		case 3:
-			/* Fill with swlo */
-			*data = ds->state;
-			break;
-		case 4:
-			/* Fill with swhi and deactivate */
-			*data = ds->state >> 8;
-			ds->active = false;
-			break;
-		}
+	if (!ds->active)
+		return false;
 
-	/* Return active state (indicating if we have more data to send) */
+	switch (ds->counter) {
+	case 0: *data = 0xff; break;
+	case 1:
+		*data = ds->config_mode ? 0xf3 : ds->analog_mode ? 0x73 : 0x41;
+		break;
+	case 2: *data = 0x5a; break;
+	default:
+		if (ds->analog_pad)
+			*data = ds->reply[ds->counter - 3];
+		else
+			*data = ds->state >> ((ds->counter - 3) * 8);
+		break;
+	}
+	ds->counter++;
+	/* Address alone has no command length yet. */
+	ds->active = ds->counter == 1 || ds->counter < ds->length;
 	return ds->active;
 }
 
@@ -104,21 +213,65 @@ static void psx_dualshock_deselect(struct psx_peripheral *peripheral)
 
 	ds->active = false;
 	ds->address_seen = false;
-	ds->read_buttons = false;
 	ds->counter = 0;
 }
 
 void psx_dualshock_receive(struct psx_peripheral *peripheral, uint8_t data)
 {
 	struct psx_dualshock *ds = peripheral->priv_data;
+	static const uint8_t actuator[2][4] = {
+		{ 1, 2, 0, 10 }, { 1, 1, 1, 20 }
+	};
 
 	/* Only the first byte under /ATT addresses a controller. */
 	if (!ds->address_seen) {
 		ds->address_seen = true;
 		ds->active = data == 0x01;
 	} else if (ds->active && ds->counter == 1) {
-		ds->read_buttons = data == 0x42;
+		psx_dualshock_command(ds, data);
+	} else if (ds->active && ds->counter == 3) {
+		switch (ds->command) {
+		case 0x43:
+			if (data <= 1)
+				ds->config_mode = data;
+			break;
+		case 0x44:
+			if (data <= 1)
+				ds->analog_mode = data;
+			break;
+		case 0x46:
+			if (data < ARRAY_SIZE(actuator))
+				memcpy(&ds->reply[2], actuator[data], sizeof(actuator[0]));
+			break;
+		case 0x48:
+			ds->reply[4] = data <= 1;
+			break;
+		case 0x4c:
+			ds->reply[3] = data == 0 ? 4 : data == 1 ? 7 : 0;
+			break;
+		}
 	}
+	if (ds->active && ds->command == 0x4d && ds->counter >= 3)
+		ds->rumble_map[ds->counter - 3] = data;
+}
+
+void psx_pad_enable_analog(struct controller_instance *instance)
+{
+	struct psx_peripheral *peripheral = instance->priv_data;
+	struct psx_dualshock *ds = peripheral->priv_data;
+
+	ds->analog_pad = true;
+#ifndef __LIBRETRO__
+	ds->stick_config = (struct input_config) {
+		.name = "psx_dualshock_sticks",
+		.descs = stick_descs,
+		.num_descs = ARRAY_SIZE(stick_descs),
+		.data = ds,
+		.callback = psx_stick_event,
+		.gamepad_callback = psx_gamepad_event
+	};
+	input_register(&ds->stick_config, false);
+#endif
 }
 
 void psx_dualshock_event(int id, enum input_type type, struct psx_dualshock *ds)
@@ -180,13 +333,24 @@ void psx_dualshock_reset(struct controller_instance *instance)
 
 	/* Reset data */
 	psx_dualshock_deselect(peripheral);
-	ds->state = 0xFFFF;
+	ds->state = 0xffff;
+	ds->config_mode = false;
+	ds->analog_mode = false;
+	ds->keys = 0;
+	ds->physical_buttons = 0xffff;
+	memset(ds->physical_stick, 0x80, sizeof(ds->physical_stick));
+	memset(ds->stick, 0x80, sizeof(ds->stick));
+	memset(ds->rumble_map, 0xff, sizeof(ds->rumble_map));
 }
 
 void psx_dualshock_deinit(struct controller_instance *instance)
 {
 	struct psx_peripheral *peripheral = instance->priv_data;
 	struct psx_dualshock *ds = peripheral->priv_data;
+#ifndef __LIBRETRO__
+	if (ds->analog_pad)
+		input_unregister(&ds->stick_config);
+#endif
 	input_unregister(&ds->input_config);
 	free(peripheral->priv_data);
 	free(peripheral);

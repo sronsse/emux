@@ -2,6 +2,7 @@
 #define _INPUT_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <list.h>
 #include <video.h>
 
@@ -316,6 +317,19 @@ struct input_desc {
 	int code;
 };
 
+/* Standard gamepad controls, independent of a host's raw joystick indices. */
+enum gamepad_control {
+	GAMEPAD_RX, GAMEPAD_RY, GAMEPAD_LX, GAMEPAD_LY,
+	GAMEPAD_SELECT, GAMEPAD_L3, GAMEPAD_R3, GAMEPAD_START,
+	GAMEPAD_UP, GAMEPAD_RIGHT, GAMEPAD_DOWN, GAMEPAD_LEFT,
+	GAMEPAD_L2, GAMEPAD_R2, GAMEPAD_L1, GAMEPAD_R1,
+	GAMEPAD_NORTH, GAMEPAD_EAST, GAMEPAD_SOUTH, GAMEPAD_WEST,
+	GAMEPAD_CONTROL_COUNT
+};
+
+typedef void (*gamepad_cb_t)(enum gamepad_control control, int16_t value,
+	input_data_t *data);
+
 typedef void (*input_cb_t)(int id, enum input_type type, input_data_t *data);
 
 struct input_config {
@@ -324,6 +338,7 @@ struct input_config {
 	int num_descs;
 	input_data_t *data;
 	input_cb_t callback;
+	gamepad_cb_t gamepad_callback;
 };
 
 struct input_frontend {
@@ -340,6 +355,7 @@ struct input_frontend {
 bool input_init(char *name, window_t *window);
 void input_set_window(window_t *window);
 void input_update();
+void input_report_gamepad(enum gamepad_control control, int16_t value);
 void input_report(struct input_event *event);
 void input_register(struct input_config *config, bool restore);
 void input_unregister(struct input_config *config);

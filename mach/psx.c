@@ -7,6 +7,7 @@
 #include <machine.h>
 #include <memory.h>
 #include <psx_audio.h>
+#include <psx_pad.h>
 #include <resource.h>
 #include <util.h>
 
@@ -82,6 +83,9 @@ static void psx_deinit(struct machine *machine);
 /* Command-line parameters */
 static char *bios_path = "scph5501.bin";
 PARAM(bios_path, string, "bios", "psx", "PSX BIOS path")
+
+static bool psx_analog;
+PARAM(psx_analog, bool, "psx-analog", "psx", "Enable a DualShock analog controller on port 1")
 
 /* The 2 MiB RAM is mirrored throughout the first 8 MiB. */
 static struct resource ram_mirrors[] = {
@@ -269,6 +273,9 @@ bool psx_init(struct machine *machine)
 		free(data);
 		return false;
 	}
+
+	if (psx_analog)
+		psx_pad_enable_analog(&dualshock_instance);
 
 	return true;
 }
