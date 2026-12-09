@@ -604,7 +604,7 @@ bool psx_ctrl_init(struct controller_instance *instance)
 		instance->num_resources);
 	ctrl->clock.rate = res->data.clk;
 	ctrl->clock.data = ctrl;
-	ctrl->clock.tick = 
+	ctrl->clock.tick =
 #ifdef EMUX_PSX_FAST_TICKS
 		emux_psx_ctrl_tick;
 #else

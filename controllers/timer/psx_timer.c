@@ -508,7 +508,7 @@ bool timer_init(struct controller_instance *instance)
 		instance->num_resources);
 	timer->clock.rate = res->data.clk;
 	timer->clock.data = timer;
-	timer->clock.tick = 
+	timer->clock.tick =
 #ifdef EMUX_PSX_FAST_TICKS
 		emux_timer_tick;
 #else

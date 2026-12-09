@@ -1417,7 +1417,7 @@ bool spu_init(struct controller_instance *instance)
 	res = resource_get("clk", RESOURCE_CLK, instance->resources,
 		instance->num_resources);
 	spu->clock.rate = res->data.clk;
-	spu->clock.tick = 
+	spu->clock.tick =
 #ifdef EMUX_PSX_FAST_TICKS
 		emux_spu_tick;
 #else

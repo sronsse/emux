@@ -4178,7 +4178,7 @@ bool gpu_init(struct controller_instance *instance)
 		instance->num_resources);
 	gpu->clock.rate = res->data.clk;
 	gpu->clock.data = gpu;
-	gpu->clock.tick = 
+	gpu->clock.tick =
 #ifdef EMUX_PSX_FAST_TICKS
 		emux_gpu_tick;
 #else

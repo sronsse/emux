@@ -4058,7 +4058,7 @@ bool r3051_init(struct cpu_instance *instance)
 		instance->num_resources);
 	cpu->clock.rate = res->data.clk;
 	cpu->clock.data = cpu;
-	cpu->clock.tick = 
+	cpu->clock.tick =
 #ifdef EMUX_PSX_FAST_TICKS
 		emux_r3051_tick;
 #else
