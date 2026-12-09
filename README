@@ -185,3 +185,9 @@ PSX performance builds can define EMUX_PSX_FAST_TICKS when all PSX
 components are linked (e.g. pass CPPFLAGS=-DEMUX_PSX_FAST_TICKS at configure
 time with CONF=psx_defconfig). Recognized clock layouts maintain registration
 order and fall back to the generic scheduler if the layout changes.
+
+PSX memory card slot 1 can use a writable raw 128 KiB image:
+    EMUX_PSX_CARD1_WRITE=/path/to/card.mcr emux --machine=psx game.cue
+A missing image is formatted automatically. An invalid existing image is
+not overwritten. EMUX_PSX_CARD1 still imports an image for session-only
+changes. The writable image takes precedence if both are set.

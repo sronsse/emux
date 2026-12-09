@@ -7,6 +7,7 @@
 #include <memory.h>
 #include <util.h>
 #include "psx_controller.h"
+#include "psx_memory_card.h"
 
 #define JOY_TX_DATA	0x00
 #define JOY_RX_DATA	0x00
@@ -109,19 +110,6 @@ struct fifo {
 	int size;
 	int pos;
 	int num;
-};
-
-#define CARD_FRAME_SIZE 128
-#define CARD_FRAME_COUNT 1024
-
-struct psx_memory_card {
-	struct psx_peripheral peripheral;
-	uint8_t image[CARD_FRAME_COUNT][CARD_FRAME_SIZE];
-	uint8_t pending[CARD_FRAME_SIZE];
-	uint8_t command, last_byte, previous, sum, flag, result;
-	uint16_t frame;
-	unsigned int step;
-	bool addressed, active;
 };
 
 struct psx_ctrl {
@@ -589,144 +577,6 @@ void psx_ctrl_tick(struct psx_ctrl *ctrl)
 	psx_ctrl_handle_interrupts(ctrl);
 }
 
-static void card_deselect(struct psx_peripheral *p)
-{
-	struct psx_memory_card *card = p->priv_data;
-
-	card->addressed = card->active = false;
-	card->step = 0;
-	card->command = card->frame = card->sum = card->last_byte = 0;
-}
-
-static void card_receive(struct psx_peripheral *p, uint8_t value)
-{
-	struct psx_memory_card *card = p->priv_data;
-	unsigned int step = card->step;
-
-	if (!card->addressed) {
-		card->addressed = true;
-		card->active = value == 0x81;
-		return;
-	}
-	if (!card->active)
-		return;
-
-	card->previous = card->last_byte;
-	card->last_byte = value;
-	if (step == 1)
-		card->command = value;
-	else if (step == 4) {
-		card->frame = (uint16_t)value << 8;
-		card->sum = value;
-	} else if (step == 5) {
-		card->frame |= value;
-		card->sum ^= value;
-	} else if (card->command == 0x57) {
-		if (step >= 6 && step < 6 + CARD_FRAME_SIZE) {
-			card->pending[step - 6] = value;
-			card->sum ^= value;
-		} else if (step == 6 + CARD_FRAME_SIZE) {
-			if (card->frame >= CARD_FRAME_COUNT)
-				card->result = 0xff;
-			else if (value != card->sum)
-				card->result = 0x4e;
-			else {
-				/* Writes affect only this session, never the source file. */
-				memcpy(card->image[card->frame], card->pending, CARD_FRAME_SIZE);
-				card->flag = 0;
-				card->result = 0x47;
-			}
-		}
-	}
-}
-
-static bool card_send(struct psx_peripheral *p, uint8_t *data)
-{
-	static const uint8_t id[] = {0x5c, 0x5d, 0x04, 0x00, 0x00, 0x80};
-	struct psx_memory_card *card = p->priv_data;
-	unsigned int step;
-
-	if (!card->active)
-		return false;
-
-	step = card->step++;
-	switch (step) {
-	case 0: *data = 0xff; return true;
-	case 1:
-		*data = card->flag;
-		card->active = card->command == 0x52 || card->command == 0x53 ||
-			card->command == 0x57;
-		return card->active;
-	case 2: *data = 0x5a; return true;
-	case 3: *data = 0x5d; return true;
-	}
-
-	if (card->command == 0x53) {
-		*data = id[step - 4];
-		card->active = step - 4 != sizeof(id) - 1;
-	} else if (step == 4)
-		*data = 0;
-	else if (step == 5)
-		*data = card->previous;
-	else if (card->command == 0x52) {
-		bool valid = card->frame < CARD_FRAME_COUNT;
-
-		switch (step) {
-		case 6: *data = 0x5c; break;
-		case 7: *data = 0x5d; break;
-		case 8: *data = valid ? card->frame >> 8 : 0xff; break;
-		case 9:
-			*data = valid ? card->frame & 0xff : 0xff;
-			card->active = valid;
-			break;
-		case 10 + CARD_FRAME_SIZE: *data = card->sum; break;
-		case 11 + CARD_FRAME_SIZE: *data = 0x47; card->active = false; break;
-		default:
-			*data = card->image[card->frame][step - 10];
-			card->sum ^= *data;
-			break;
-		}
-	} else if (step <= 6 + CARD_FRAME_SIZE)
-		*data = card->previous;
-	else if (step == 7 + CARD_FRAME_SIZE)
-		*data = 0x5c;
-	else if (step == 8 + CARD_FRAME_SIZE)
-		*data = 0x5d;
-	else {
-		*data = card->result;
-		card->active = false;
-	}
-
-	return card->active;
-}
-
-static struct psx_memory_card *card_open(const char *path)
-{
-	struct psx_memory_card *card;
-	FILE *file;
-
-	if (path == NULL || !(file = fopen(path, "rb")))
-		return NULL;
-
-	card = calloc(1, sizeof(*card));
-	if (!card || fread(card->image, 1, sizeof(card->image), file) != sizeof(card->image) ||
-	    fgetc(file) != EOF || card->image[0][0] != 'M' || card->image[0][1] != 'C') {
-		free(card);
-		card = NULL;
-	} else {
-		card->flag = 8;
-		card->peripheral = (struct psx_peripheral) {
-			.priv_data = card,
-			.port = 1,
-			.send = card_send,
-			.deselect = card_deselect,
-			.receive = card_receive
-		};
-	}
-	fclose(file);
-	return card;
-}
-
 bool psx_ctrl_init(struct controller_instance *instance)
 {
 	struct psx_ctrl *ctrl;
@@ -776,10 +626,10 @@ bool psx_ctrl_init(struct controller_instance *instance)
 	ctrl->rx_fifo.size = RX_FIFO_SIZE;
 
 	card_path = getenv("EMUX_PSX_CARD1");
-	ctrl->card = card_open(card_path);
+	ctrl->card = psx_card_open(card_path, getenv("EMUX_PSX_CARD1_WRITE"));
 	if (ctrl->card)
-		psx_ctrl_add(instance, &ctrl->card->peripheral);
-	else if (card_path)
+		psx_ctrl_add(instance, psx_card_peripheral(ctrl->card));
+	else if (card_path || getenv("EMUX_PSX_CARD1_WRITE"))
 		LOG_W("Could not attach raw PSX card image to slot 1.\n");
 
 
@@ -791,7 +641,7 @@ void psx_ctrl_reset(struct controller_instance *instance)
 	struct psx_ctrl *ctrl = instance->priv_data;
 
 	if (ctrl->card)
-		card_deselect(&ctrl->card->peripheral);
+		psx_card_peripheral(ctrl->card)->deselect(psx_card_peripheral(ctrl->card));
 
 	/* Reset registers and states */
 	ctrl->joy_stat.raw = 0;
@@ -821,7 +671,7 @@ void psx_ctrl_deinit(struct controller_instance *instance)
 {
 	struct psx_ctrl *ctrl = instance->priv_data;
 	list_remove_all(&ctrl->peripherals);
-	free(ctrl->card);
+	psx_card_close(ctrl->card);
 	free(ctrl->tx_fifo.data);
 	free(ctrl->rx_fifo.data);
 	free(ctrl);

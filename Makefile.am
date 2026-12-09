@@ -224,14 +224,21 @@ if CONFIG_CONTROLLER_INPUT_SMS
 emux_SOURCES += controllers/input/sms_controller.c
 endif
 if CONFIG_CONTROLLER_INPUT_PSX
-emux_SOURCES += controllers/input/psx_controller.c
+emux_SOURCES += controllers/input/psx_controller.c \
+	controllers/input/psx_memory_card.c controllers/input/psx_memory_card.h
 check_PROGRAMS += test-psx-controller
 TESTS += test-psx-controller
 test_psx_controller_SOURCES = tests/psx_controller.c \
 	controllers/input/psx_controller.c controllers/input/psx_dualshock.c \
+	controllers/input/psx_memory_card.c \
 	main/clock.c main/memory.c \
 	main/resource.c
 test_psx_controller_CPPFLAGS = -I$(srcdir)/include
+check_PROGRAMS += test-psx-card-persistence
+TESTS += test-psx-card-persistence
+test_psx_card_persistence_SOURCES = tests/psx_card_persistence.c \
+	controllers/input/psx_memory_card.c
+test_psx_card_persistence_CPPFLAGS = -I$(srcdir)/include -I$(srcdir)/controllers/input
 emux_SOURCES += controllers/input/psx_controller.h
 emux_SOURCES += controllers/input/psx_dualshock.c
 endif
