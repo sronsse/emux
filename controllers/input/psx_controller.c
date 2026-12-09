@@ -149,6 +149,10 @@ static bool psx_ctrl_init(struct controller_instance *instance);
 static void psx_ctrl_reset(struct controller_instance *instance);
 static void psx_ctrl_deinit(struct controller_instance *instance);
 static void psx_ctrl_tick(struct psx_ctrl *ctrl);
+#ifdef EMUX_PSX_FAST_TICKS
+void emux_psx_ctrl_tick(void *data) { psx_ctrl_tick(data); }
+#endif
+
 static void psx_ctrl_handle_interrupts(struct psx_ctrl *ctrl);
 static void psx_ctrl_transfer(struct psx_ctrl *ctrl);
 static void psx_ctrl_reload_timer(struct psx_ctrl *ctrl);
@@ -750,7 +754,12 @@ bool psx_ctrl_init(struct controller_instance *instance)
 		instance->num_resources);
 	ctrl->clock.rate = res->data.clk;
 	ctrl->clock.data = ctrl;
-	ctrl->clock.tick = (clock_tick_t)psx_ctrl_tick;
+	ctrl->clock.tick = 
+#ifdef EMUX_PSX_FAST_TICKS
+		emux_psx_ctrl_tick;
+#else
+		(clock_tick_t)psx_ctrl_tick;
+#endif
 	clock_add_periodic(&ctrl->clock);
 
 	/* Get IRQ */

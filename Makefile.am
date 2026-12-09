@@ -287,7 +287,7 @@ test_psx_timer_SOURCES = tests/psx_timer.c controllers/timer/psx_timer.c \
 test_psx_timer_CPPFLAGS = -I$(srcdir)/include
 endif
 if CONFIG_CONTROLLER_VIDEO_GPU
-emux_SOURCES += controllers/video/gpu.c
+emux_SOURCES += controllers/video/gpu.c controllers/video/psx_sprite_neon.h
 check_PROGRAMS += test-psx-gpu
 TESTS += test-psx-gpu
 test_psx_gpu_SOURCES = tests/psx_gpu.c controllers/video/gpu.c \

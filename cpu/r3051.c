@@ -457,6 +457,10 @@ static void r3051_branch(struct r3051 *cpu, uint32_t PC);
 static void r3051_load(struct r3051 *cpu, uint8_t reg, uint32_t data);
 static void r3051_set(struct r3051 *cpu, uint8_t reg, uint32_t data);
 static void r3051_tick(struct r3051 *cpu);
+#ifdef EMUX_PSX_FAST_TICKS
+void emux_r3051_tick(void *data) { r3051_tick(data); }
+#endif
+
 static void r3051_opcode_SPECIAL(struct r3051 *cpu);
 static void r3051_opcode_BCOND(struct r3051 *cpu);
 static void r3051_opcode_COP0(struct r3051 *cpu);
@@ -569,6 +573,13 @@ static inline void GPF(struct r3051 *cpu);
 static inline void GPL(struct r3051 *cpu);
 static inline void NCCT(struct r3051 *cpu);
 
+/* R3051 operations run in its own clock callback, so they can charge
+ * the known clock directly instead of loading the scheduler's cursor. */
+static inline void r3051_consume(struct r3051 *cpu, int cycles)
+{
+	cpu->clock.num_remaining_cycles += cycles * cpu->clock.div;
+}
+
 static struct mops int_ctrl_mops = {
 	.readw = (readw_t)r3051_int_ctrl_readw,
 	.readl = (readl_t)r3051_int_ctrl_readl,
@@ -654,7 +665,7 @@ void r3051_int_ctrl_writel(struct r3051 *cpu, uint32_t l, uint32_t a)
 			a = PHYSICAL_ADDRESS(a); \
 	\
 		/* Handle DRAM access timing */ \
-		clock_consume(4); \
+		r3051_consume(cpu, 4); \
 	\
 		/* Call regular memory operation */ \
 		return memory_read##ext(cpu->bus_id, a); \
@@ -674,7 +685,7 @@ void r3051_int_ctrl_writel(struct r3051 *cpu, uint32_t l, uint32_t a)
 		/* Handle scenario where cache is not isolated */ \
 		if (!cpu->cop0.stat.IsC) { \
 			/* Handle DRAM access timing */ \
-			clock_consume(4); \
+			r3051_consume(cpu, 4); \
 	\
 			/* Call memory operation */ \
 			memory_write##ext(cpu->bus_id, data, a); \
@@ -2061,7 +2072,7 @@ void RTPS(struct r3051 *cpu)
 	cop2->MAC[0] = F(cop2, res);
 	cop2->IR[0].data = Lm_H(cop2, res >> 12);
 
-	clock_consume(23);
+	r3051_consume(cpu, 23);
 }
 
 /* NCLIP - Normal clipping */
@@ -2081,7 +2092,7 @@ void NCLIP(struct r3051 *cpu)
 	res += cop2->SXY[2].X * (cop2->SXY[0].Y - cop2->SXY[1].Y);
 	cop2->MAC[0] = F(cop2, res);
 
-	clock_consume(8);
+	r3051_consume(cpu, 8);
 }
 
 /* OP - Outer product of 2 vectors */
@@ -2120,7 +2131,7 @@ void OP(struct r3051 *cpu)
 		cop2->IR[i + 1].data = res;
 	}
 
-	clock_consume(6);
+	r3051_consume(cpu, 6);
 }
 
 /* DPCS - Depth Cueing (single) */
@@ -2174,7 +2185,7 @@ void DPCS(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(8);
+	r3051_consume(cpu, 8);
 }
 
 /* INTPL - Interpolation of a vector and far color */
@@ -2226,7 +2237,7 @@ void INTPL(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(8);
+	r3051_consume(cpu, 8);
 }
 
 /* MVMVA - Multiply vector by matrix and add vector */
@@ -2334,7 +2345,7 @@ void MVMVA(struct r3051 *cpu)
 		cop2->IR[i + 1].data = res;
 	}
 
-	clock_consume(8);
+	r3051_consume(cpu, 8);
 }
 
 /* NCDS - Normal color depth cue (single vector) */
@@ -2431,7 +2442,7 @@ void NCDS(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(19);
+	r3051_consume(cpu, 19);
 }
 
 /* CDP - Color Depth Cue */
@@ -2507,7 +2518,7 @@ void CDP(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(13);
+	r3051_consume(cpu, 13);
 }
 
 /* NCDT - Normal color depth cue (triple vector) */
@@ -2608,7 +2619,7 @@ void NCDT(struct r3051 *cpu)
 		}
 	}
 
-	clock_consume(44);
+	r3051_consume(cpu, 44);
 }
 
 /* NCCS - Normal Color Color (single vector) */
@@ -2699,7 +2710,7 @@ void NCCS(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(17);
+	r3051_consume(cpu, 17);
 }
 
 /* CC - Color Color */
@@ -2769,7 +2780,7 @@ void CC(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(11);
+	r3051_consume(cpu, 11);
 }
 
 /* NCS - Normal color (single) */
@@ -2845,7 +2856,7 @@ void NCS(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(14);
+	r3051_consume(cpu, 14);
 }
 
 /* NCT - Normal color (triple) */
@@ -2925,7 +2936,7 @@ void NCT(struct r3051 *cpu)
 		}
 	}
 
-	clock_consume(30);
+	r3051_consume(cpu, 30);
 }
 
 /* SQR - Square vector */
@@ -2957,7 +2968,7 @@ void SQR(struct r3051 *cpu)
 		cop2->IR[i + 1].data = res;
 	}
 
-	clock_consume(5);
+	r3051_consume(cpu, 5);
 }
 
 /* DCPL - Depth Cue Color light */
@@ -3009,7 +3020,7 @@ void DCPL(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(8);
+	r3051_consume(cpu, 8);
 }
 
 /* DPCT - Depth Cueing (triple) */
@@ -3068,7 +3079,7 @@ void DPCT(struct r3051 *cpu)
 		}
 	}
 
-	clock_consume(17);
+	r3051_consume(cpu, 17);
 }
 
 /* AVSZ3 - Average of three Z values (for Triangles) */
@@ -3087,7 +3098,7 @@ void AVSZ3(struct r3051 *cpu)
 	/* OTZ = Lm_D[MAC0] */
 	cop2->OTZ = Lm_D(cop2, cop2->MAC[0] >> 12, true);
 
-	clock_consume(5);
+	r3051_consume(cpu, 5);
 }
 
 /* AVSZ4 - Average of four Z values (for Quads) */
@@ -3107,7 +3118,7 @@ void AVSZ4(struct r3051 *cpu)
 	/* OTZ = Lm_D[MAC0] */
 	cop2->OTZ = Lm_D(cop2, cop2->MAC[0] >> 12, true);
 
-	clock_consume(6);
+	r3051_consume(cpu, 6);
 }
 
 /* RTPT - Perspective Transformation (triple) */
@@ -3185,7 +3196,7 @@ void RTPT(struct r3051 *cpu)
 	cop2->MAC[0] = F(cop2, res);
 	cop2->IR[0].data = Lm_H(cop2, res >> 12);
 
-	clock_consume(23);
+	r3051_consume(cpu, 23);
 }
 
 /* GPF - General purpose interpolation */
@@ -3232,7 +3243,7 @@ void GPF(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(5);
+	r3051_consume(cpu, 5);
 }
 
 /* GPL - General purpose interpolation with base */
@@ -3280,7 +3291,7 @@ void GPL(struct r3051 *cpu)
 		cop2->RGB_FIFO[2].data[i] = res;
 	}
 
-	clock_consume(5);
+	r3051_consume(cpu, 5);
 }
 
 /* NCCT - Normal Color Color (triple vector) */
@@ -3375,7 +3386,7 @@ void NCCT(struct r3051 *cpu)
 		}
 	}
 
-	clock_consume(39);
+	r3051_consume(cpu, 39);
 }
 
 void LWC2(struct r3051 *cpu)
@@ -3434,7 +3445,7 @@ void r3051_fetch(struct r3051 *cpu)
 	if (!cache_access) {
 		cpu->instruction.raw = memory_readl(cpu->bus_id, a);
 		cpu->PC += 4;
-		clock_consume(4);
+		r3051_consume(cpu, 4);
 		return;
 	}
 
@@ -3462,7 +3473,7 @@ void r3051_fetch(struct r3051 *cpu)
 		line->instructions[i].value = memory_readl(cpu->bus_id, a);
 		line->instructions[i].valid = true;
 		a += 4;
-		clock_consume(1);
+		r3051_consume(cpu, 1);
 	}
 
 	/* Update cache line tag */
@@ -3471,7 +3482,7 @@ void r3051_fetch(struct r3051 *cpu)
 	/* Fill instruction from cache (which is now valid) */
 	cpu->instruction.raw = line->instructions[address.index].value;
 	cpu->PC += 4;
-	clock_consume(3);
+	r3051_consume(cpu, 3);
 }
 
 static void r3051_execute_gte_before_interrupt(struct r3051 *cpu)
@@ -3519,9 +3530,8 @@ static void r3051_execute_gte_before_interrupt(struct r3051 *cpu)
 void r3051_handle_interrupts(struct r3051 *cpu)
 {
 	/* An interrupt must be both pending and unmasked in COP0. */
-	if (!cpu->cop0.stat.IEc ||
-		(!(cpu->cop0.cause.IP & cpu->cop0.stat.Intr) &&
-		 !(cpu->cop0.cause.Sw & cpu->cop0.stat.Sw)))
+	const uint32_t status = cpu->cop0.stat.raw;
+	if (!(status & 1u) || !(cpu->cop0.cause.raw & status & 0xff00u))
 		return;
 
 	r3051_execute_gte_before_interrupt(cpu);
@@ -3711,7 +3721,7 @@ void r3051_tick(struct r3051 *cpu)
 	cpu->zr = 0;
 
 	/* Always consume one cycle */
-	clock_consume(1);
+	r3051_consume(cpu, 1);
 }
 
 void r3051_opcode_SPECIAL(struct r3051 *cpu)
@@ -4048,7 +4058,12 @@ bool r3051_init(struct cpu_instance *instance)
 		instance->num_resources);
 	cpu->clock.rate = res->data.clk;
 	cpu->clock.data = cpu;
-	cpu->clock.tick = (clock_tick_t)r3051_tick;
+	cpu->clock.tick = 
+#ifdef EMUX_PSX_FAST_TICKS
+		emux_r3051_tick;
+#else
+		(clock_tick_t)r3051_tick;
+#endif
 	clock_add(&cpu->clock);
 
 	/* Add scratchpad region */

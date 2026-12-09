@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <audio.h>
+#include <clock.h>
 #include <cmdline.h>
 #include <libretro.h>
 #include <log.h>
@@ -106,8 +107,7 @@ void retro_reset(void)
 void retro_run(void)
 {
 	/* Run until screen is updated */
-	while (!video_updated())
-		machine_step();
+	clock_run_until(video_updated);
 }
 
 bool retro_load_game(const struct retro_game_info *info)

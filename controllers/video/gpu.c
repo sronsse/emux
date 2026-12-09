@@ -1,3 +1,6 @@
+#if defined(__aarch64__)
+#include "psx_sprite_neon.h"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -550,6 +553,10 @@ static void gpu_gp0_cmd(struct gpu *gpu, union cmd cmd);
 static void gpu_gp1_cmd(struct gpu *gpu, union cmd cmd);
 static void gpu_inc_counters(struct gpu *gpu, int num_cycles);
 static void gpu_tick(struct gpu *gpu);
+#ifdef EMUX_PSX_FAST_TICKS
+void emux_gpu_tick(void *data) { gpu_tick(data); }
+#endif
+
 
 static bool draw_allowed(struct gpu *gpu, int y);
 static void draw_pixel(struct gpu *gpu, struct pixel *pixel);
@@ -1276,6 +1283,115 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	draw_triangle_flat_top(gpu, &flat);
 }
 
+/* Raw or neutrally modulated opaque sprites with no texture window can
+ * copy texels directly. Keep texture/CLUT reads live: VRAM feedback and
+ * overlapping source and destination still observe the original order.
+ */
+static bool draw_opaque_sprite(struct gpu *gpu, const struct rectangle *rect)
+{
+	const struct render_data *r = rect->render_data;
+	if (!r->textured || !r->opaque || r->dithering || gpu->stat.tex_disable ||
+		gpu->stat.draw_pixels || gpu->x_flip || gpu->y_flip ||
+		gpu->tex_window_mask_x || gpu->tex_window_mask_y)
+		return false;
+	if (!r->raw && (rect->c.r != 128 || rect->c.g != 128 || rect->c.b != 128))
+		return false;
+
+	const int left = rect->x + gpu->drawing_offset_x;
+	const int top = rect->y + gpu->drawing_offset_y;
+	int x0 = (left < gpu->drawing_area_x1) ? gpu->drawing_area_x1 : left;
+	int y0 = (top < gpu->drawing_area_y1) ? gpu->drawing_area_y1 : top;
+	int x1 = left + rect->width;
+	int y1 = top + rect->height;
+	if (x1 > gpu->drawing_area_x2 + 1) x1 = gpu->drawing_area_x2 + 1;
+	if (y1 > gpu->drawing_area_y2 + 1) y1 = gpu->drawing_area_y2 + 1;
+	if (x1 > FB_W) x1 = FB_W;
+	if (y1 > FB_H) y1 = FB_H;
+	if (x0 >= x1 || y0 >= y1) return true;
+
+	uint8_t *vram = gpu->vram;
+	const uint8_t *palette = vram + 2 * (r->clut_x * 16 + r->clut_y * FB_W);
+	const unsigned u0 = (uint8_t)(rect->u + x0 - left);
+	const unsigned tex_x = r->tex_page_x * 128;
+	const unsigned tex_y = r->tex_page_y * 256;
+	const uint8_t mask = gpu->stat.set_mask_bit ? 0x80 : 0;
+#if defined(__aarch64__)
+	/* The scalar path preserves draw-order feedback when either source
+	 * could be modified by this rectangle. SIMD preloads sources only
+	 * for a geometrically disjoint destination.
+	 */
+	int page_x_words = tex_x / 2;
+	int pal_x_words = r->clut_x * 16;
+	int py = r->clut_y;
+	bool vec4 = r->tex_page_colors == TEX_4BIT && x1 - x0 >= 32 &&
+		page_x_words + 64 <= FB_W && pal_x_words + 16 <= FB_W &&
+		(x1 <= page_x_words || x0 >= page_x_words + 64 ||
+		 y1 <= (int)tex_y || y0 >= (int)tex_y + 256) &&
+		(y1 <= py || y0 > py || x1 <= pal_x_words || x0 >= pal_x_words + 16);
+	uint8x16x2_t vpalette;
+	if (vec4)
+		vpalette = vld2q_u8(palette);
+#endif
+
+
+	for (int y = y0; y < y1; y++) {
+		if (!draw_allowed(gpu, y - gpu->drawing_offset_y))
+			continue;
+		unsigned u = u0;
+		unsigned v = (uint8_t)(rect->v + y - top);
+		const uint8_t *tex = vram + (tex_y + v) * FB_W * 2 + tex_x;
+		uint8_t *out = vram + (y * FB_W + x0) * 2;
+		switch (r->tex_page_colors) {
+		case TEX_4BIT:
+#if defined(__aarch64__)
+			if (vec4) {
+				int x = x0;
+				for (; x < x1;) {
+					if (!(u & 3u) && u <= 240 && x <= x1 - 16) {
+						sprite4_neon_16(out, tex + u / 2, vpalette, mask);
+						x += 16;
+						u = (u + 16) & 255u;
+						out += 32;
+					} else {
+						unsigned index = (tex[(u >> 1) ^ 1u] >> ((u & 1u) * 4)) & 15u;
+						uint8_t hi = palette[index * 2];
+						uint8_t lo = palette[index * 2 + 1];
+						if (hi | lo) { out[0] = hi | mask; out[1] = lo; }
+						x++;
+						u = (u + 1) & 255u;
+						out += 2;
+					}
+				}
+				break;
+			}
+#endif
+			for (int x = x0; x < x1; x++, out += 2, u = (u + 1) & 255u) {
+				unsigned index = (tex[(u >> 1) ^ 1u] >> ((u & 1u) * 4)) & 15u;
+				uint8_t hi = palette[index * 2];
+				uint8_t lo = palette[index * 2 + 1];
+				if (hi | lo) { out[0] = hi | mask; out[1] = lo; }
+			}
+			break;
+		case TEX_8BIT:
+			for (int x = x0; x < x1; x++, out += 2, u = (u + 1) & 255u) {
+				unsigned index = tex[u ^ 1u];
+				uint8_t hi = palette[index * 2];
+				uint8_t lo = palette[index * 2 + 1];
+				if (hi | lo) { out[0] = hi | mask; out[1] = lo; }
+			}
+			break;
+		default:
+			for (int x = x0; x < x1; x++, out += 2, u = (u + 1) & 255u) {
+				uint8_t hi = tex[u * 2];
+				uint8_t lo = tex[u * 2 + 1];
+				if (hi | lo) { out[0] = hi | mask; out[1] = lo; }
+			}
+			break;
+		}
+	}
+	return true;
+}
+
 void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle)
 {
 	struct pixel pixel;
@@ -1283,6 +1399,9 @@ void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle)
 	int32_t y;
 	uint8_t u;
 	uint8_t v;
+
+	if (draw_opaque_sprite(gpu, rectangle))
+		return;
 
 	/* Copy render data */
 	pixel.render_data = rectangle->render_data;
@@ -4010,7 +4129,12 @@ bool gpu_init(struct controller_instance *instance)
 		instance->num_resources);
 	gpu->clock.rate = res->data.clk;
 	gpu->clock.data = gpu;
-	gpu->clock.tick = (clock_tick_t)gpu_tick;
+	gpu->clock.tick = 
+#ifdef EMUX_PSX_FAST_TICKS
+		emux_gpu_tick;
+#else
+		(clock_tick_t)gpu_tick;
+#endif
 	clock_add(&gpu->clock);
 
 	/* Get VBLANK IRQ */

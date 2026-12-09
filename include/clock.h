@@ -12,12 +12,27 @@ struct clock {
 	float div;
 	float num_remaining_cycles;
 	bool enabled;
+	unsigned int *enable_watch;
+	unsigned int enable_bit;
+	bool watchable_enable;
 	struct clock *periodic_master;
 	bool periodic_due;
 	uint64_t periodic_ticks;
 	clock_data_t *data;
 	clock_tick_t tick;
 };
+
+/* Notify a clock's optional enable watcher without changing timing. */
+static inline void clock_set_enabled(struct clock *clock, bool enabled)
+{
+	clock->enabled = enabled;
+	if (clock->enable_watch) {
+		if (enabled)
+			*clock->enable_watch |= clock->enable_bit;
+		else
+			*clock->enable_watch &= ~clock->enable_bit;
+	}
+}
 
 void clock_add(struct clock *clock);
 /* Fixed period: callback must not consume cycles. Same-rate clocks share
@@ -32,6 +47,7 @@ static inline uint64_t clock_periodic_ticks(struct clock *clock)
 }
 void clock_reset();
 void clock_tick_all(bool handle_delay);
+void clock_run_until(bool (*stop)(void));
 void clock_remove_all();
 
 extern struct clock *current_clock;

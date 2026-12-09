@@ -65,6 +65,10 @@ struct timer {
 static bool timer_init(struct controller_instance *instance);
 static void timer_deinit(struct controller_instance *instance);
 static void timer_tick(struct timer *timer);
+#ifdef EMUX_PSX_FAST_TICKS
+void emux_timer_tick(void *data) { timer_tick(data); }
+#endif
+
 static uint16_t timer_readw(struct timer *timer, address_t a);
 static void timer_writew(struct timer *timer, uint16_t w, address_t a);
 static uint32_t timer_readl(struct timer *timer, address_t a);
@@ -504,7 +508,12 @@ bool timer_init(struct controller_instance *instance)
 		instance->num_resources);
 	timer->clock.rate = res->data.clk;
 	timer->clock.data = timer;
-	timer->clock.tick = (clock_tick_t)timer_tick;
+	timer->clock.tick = 
+#ifdef EMUX_PSX_FAST_TICKS
+		emux_timer_tick;
+#else
+		(clock_tick_t)timer_tick;
+#endif
 	clock_add_periodic(&timer->clock);
 
 	/* Register to GPU events */

@@ -310,7 +310,7 @@ void psx_dma_start_transfer(struct psx_dma *psx_dma, int ch)
 	/* Use the DMA clock for both blocking and request-driven transfer
 	 * completion; request-mode MDEC and SPU payloads still move in bulk.
 	 */
-	psx_dma->clock.enabled = true;
+	clock_set_enabled(&psx_dma->clock, true);
 	if (psx_dma_halts_cpu(chcr, ch))
 		cpu_halt(true);
 }
@@ -590,7 +590,7 @@ void psx_dma_tick(struct psx_dma *psx_dma)
 
 	/* Disable main clock and unhalt CPU if no channel is busy */
 	if (!busy)
-		psx_dma->clock.enabled = false;
+		clock_set_enabled(&psx_dma->clock, false);
 	if (!halt)
 		cpu_halt(false);
 }
@@ -633,6 +633,7 @@ bool psx_dma_init(struct controller_instance *instance)
 	psx_dma->clock.data = psx_dma;
 	psx_dma->clock.tick = (clock_tick_t)psx_dma_tick;
 	clock_add(&psx_dma->clock);
+	psx_dma->clock.watchable_enable = true; /* All changes use clock_set_enabled. */
 
 	return true;
 }
@@ -648,7 +649,7 @@ void psx_dma_reset(struct controller_instance *instance)
 	memset(psx_dma->channels, 0, NUM_CHANNELS * sizeof(struct channel));
 
 	/* Disable clock */
-	psx_dma->clock.enabled = false;
+	clock_set_enabled(&psx_dma->clock, false);
 }
 
 void psx_dma_deinit(struct controller_instance *instance)

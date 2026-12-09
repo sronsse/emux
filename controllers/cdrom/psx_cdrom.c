@@ -534,7 +534,7 @@ static void cmd_play(struct psx_cdrom *cdrom)
 	cdrom->stat.spindle_motor = 1;
 	cdrom->stat.state_bits = STATE_PLAY;
 	cdrom->reading = false;
-	cdrom->data_clock.enabled = true;
+	clock_set_enabled(&cdrom->data_clock, true);
 	cmd_handle_status(cdrom, ERR_NO_ERROR);
 	cdrom->cmd.complete = true;
 }
@@ -568,7 +568,7 @@ void cmd_readn(struct psx_cdrom *cdrom)
 	then it's repeatedly sending "stat, INT1 --> datablock", that is
 	continued even after a successful read has occured; use the Pause
 	command to terminate the repeated INT1 responses. */
-	cdrom->data_clock.enabled = true;
+	clock_set_enabled(&cdrom->data_clock, true);
 
 	/* Complete command */
 	cdrom->cmd.complete = true;
@@ -589,7 +589,7 @@ void cmd_stop(struct psx_cdrom *cdrom)
 	if (cdrom->cmd.step == 1) {
 		cdrom->stat.state_bits = STATE_NORMAL;
 		cdrom->reading = false;
-		cdrom->data_clock.enabled = false;
+		clock_set_enabled(&cdrom->data_clock, false);
 		cdrom->data_header_lsn = -1;
 		xa_reset(cdrom);
 		cmd_handle_status(cdrom, ERR_NO_ERROR);
@@ -1163,7 +1163,7 @@ void cmd_reads(struct psx_cdrom *cdrom)
 	/* Read without automatic retry. Maybe intended for continous streaming
 	video output (to skip bad frames, rather than to interrupt the stream by
 	performing read retries). */
-	cdrom->data_clock.enabled = true;
+	clock_set_enabled(&cdrom->data_clock, true);
 
 	/* Complete command */
 	cdrom->cmd.complete = true;
@@ -1330,7 +1330,7 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 
 		/* Set command to be executed and enable command clock */
 		cdrom->cmd.pending = b;
-		cdrom->cmd_clock.enabled = true;
+		clock_set_enabled(&cdrom->cmd_clock, true);
 		break;
 	case PARAM_FIFO:
 		/* Enqueue parameter FIFO */
@@ -1381,11 +1381,11 @@ void psx_cdrom_writeb(struct psx_cdrom *cdrom, uint8_t b, address_t address)
 		if (int_flag_w.ack_int1_int7) {
 			/* Re-schedule command clock if needed */
 			if (!cdrom->cmd.complete || (cdrom->cmd.pending != 0))
-				cdrom->cmd_clock.enabled = true;
+				clock_set_enabled(&cdrom->cmd_clock, true);
 
 			/* Re-schedule data clock if needed */
 			if (cdrom->reading)
-				cdrom->data_clock.enabled = true;
+				clock_set_enabled(&cdrom->data_clock, true);
 		}
 		break;
 	case VOL_RIGHT_RIGHT:
@@ -1725,7 +1725,7 @@ void psx_cdrom_cmd_tick(struct psx_cdrom *cdrom)
 
 	/* Disable clock and exit if command is complete or blocked */
 	if (cdrom->cmd.complete || (cdrom->int_flag.resp_received != INT0)) {
-		cdrom->cmd_clock.enabled = false;
+		clock_set_enabled(&cdrom->cmd_clock, false);
 		return;
 	}
 
@@ -1760,7 +1760,7 @@ void psx_cdrom_data_tick(struct psx_cdrom *cdrom)
 	/* Reset reading flag and disable clock if needed */
 	if (!playing && cdrom->stat.state_bits != STATE_READ) {
 		cdrom->reading = false;
-		cdrom->data_clock.enabled = false;
+		clock_set_enabled(&cdrom->data_clock, false);
 		return;
 	}
 
@@ -1893,6 +1893,7 @@ bool psx_cdrom_init(struct controller_instance *instance)
 	cdrom->cmd_clock.data = cdrom;
 	cdrom->cmd_clock.tick = (clock_tick_t)psx_cdrom_cmd_tick;
 	clock_add(&cdrom->cmd_clock);
+	cdrom->cmd_clock.watchable_enable = true; /* All changes use clock_set_enabled. */
 
 	/* Add data clock */
 	res = resource_get("clk",
@@ -1903,6 +1904,7 @@ bool psx_cdrom_init(struct controller_instance *instance)
 	cdrom->data_clock.data = cdrom;
 	cdrom->data_clock.tick = (clock_tick_t)psx_cdrom_data_tick;
 	clock_add(&cdrom->data_clock);
+	cdrom->data_clock.watchable_enable = true; /* All changes use clock_set_enabled. */
 
 	/* Get IRQ */
 	res = resource_get("irq",
@@ -1972,8 +1974,8 @@ void psx_cdrom_reset(struct controller_instance *instance)
 	cdrom->sram.size = 0;
 
 	/* Make sure clocks are disabled */
-	cdrom->cmd_clock.enabled = false;
-	cdrom->data_clock.enabled = false;
+	clock_set_enabled(&cdrom->cmd_clock, false);
+	clock_set_enabled(&cdrom->data_clock, false);
 }
 
 void psx_cdrom_deinit(struct controller_instance *instance)

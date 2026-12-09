@@ -509,6 +509,11 @@ static int spu_voice_sample(struct spu *spu, unsigned int index, int previous)
 	return out;
 }
 
+
+#ifdef EMUX_PSX_FAST_TICKS
+static void spu_tick(struct spu *);
+void emux_spu_tick(void *data) { spu_tick(data); }
+#endif
 static void spu_tick(struct spu *spu)
 {
 	struct psx_audio_frame cd = psx_cd_audio_pop(spu->cd_audio);
@@ -1412,7 +1417,12 @@ bool spu_init(struct controller_instance *instance)
 	res = resource_get("clk", RESOURCE_CLK, instance->resources,
 		instance->num_resources);
 	spu->clock.rate = res->data.clk;
-	spu->clock.tick = (clock_tick_t)spu_tick;
+	spu->clock.tick = 
+#ifdef EMUX_PSX_FAST_TICKS
+		emux_spu_tick;
+#else
+		(clock_tick_t)spu_tick;
+#endif
 	spu->clock.data = spu;
 	clock_add(&spu->clock);
 
