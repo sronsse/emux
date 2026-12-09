@@ -66,6 +66,8 @@ struct pixel {
 };
 
 struct line {
+	int left;
+	int right;
 	float x1;
 	float x2;
 	float y;
@@ -76,6 +78,13 @@ struct line {
 	float v1;
 	float v2;
 	struct render_data *render_data;
+};
+
+struct triangle_edge {
+	int x;
+	int y;
+	int dx;
+	int dy;
 };
 
 struct triangle {
@@ -561,8 +570,10 @@ void emux_gpu_tick(void *data) { gpu_tick(data); }
 static bool draw_allowed(struct gpu *gpu, int y);
 static void draw_pixel(struct gpu *gpu, struct pixel *pixel);
 static void draw_line(struct gpu *gpu, struct line *line);
-static void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *tri);
-static void draw_triangle_flat_top(struct gpu *gpu, struct triangle *tri);
+static void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *tri,
+	const struct triangle_edge *a, const struct triangle_edge *b);
+static void draw_triangle_flat_top(struct gpu *gpu, struct triangle *tri,
+	const struct triangle_edge *a, const struct triangle_edge *b);
 static void draw_triangle(struct gpu *gpu, struct triangle *tri);
 static void draw_rectangle(struct gpu *gpu, struct rectangle *rectangle);
 static void draw_ray(struct gpu *gpu, struct ray *ray);
@@ -900,11 +911,11 @@ void draw_line(struct gpu *gpu, struct line *line)
 	left -= gpu->drawing_offset_x;
 	right -= gpu->drawing_offset_x;
 
-	start = (int)floorf(line->x1);
+	start = line->left;
 	if (start < left)
 		start = left;
-	right = (right < (int)ceilf(line->x2) - 1) ?
-		right : (int)ceilf(line->x2) - 1;
+	if (right >= line->right)
+		right = line->right - 1;
 	if (start > right)
 		return;
 
@@ -947,7 +958,29 @@ void draw_line(struct gpu *gpu, struct line *line)
 	}
 }
 
-void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
+/* A triangle owns [ceil(left), ceil(right)) on each row. Compute both
+ * bounds from the original integer vertices, not from independently
+ * accumulated floating-point edges or the synthetic split vertex.
+ */
+static inline int triangle_edge_x(const struct triangle_edge *edge, int y)
+{
+	int n = edge->dx * (y - edge->y);
+
+	return edge->x + n / edge->dy + (n % edge->dy > 0);
+}
+
+static inline void triangle_span_bounds(struct line *line, int y,
+	const struct triangle_edge *a, const struct triangle_edge *b)
+{
+	int x0 = triangle_edge_x(a, y);
+	int x1 = triangle_edge_x(b, y);
+
+	line->left = x0 < x1 ? x0 : x1;
+	line->right = x0 < x1 ? x1 : x0;
+}
+
+void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle,
+	const struct triangle_edge *a, const struct triangle_edge *b)
 {
 	float x;
 	float y;
@@ -1032,12 +1065,15 @@ void draw_triangle_flat_bottom(struct gpu *gpu, struct triangle *triangle)
 		x2 += x2_inc;
 
 		/* Draw single line if allowed */
-		if (draw_allowed(gpu, l.y))
+		if (draw_allowed(gpu, l.y)) {
+			triangle_span_bounds(&l, (int)y, a, b);
 			draw_line(gpu, &l);
+		}
 	}
 }
 
-void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
+void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle,
+	const struct triangle_edge *a, const struct triangle_edge *b)
 {
 	float x;
 	float y;
@@ -1122,8 +1158,10 @@ void draw_triangle_flat_top(struct gpu *gpu, struct triangle *triangle)
 		x2 -= x2_inc;
 
 		/* Draw single line if allowed */
-		if (draw_allowed(gpu, l.y))
+		if (draw_allowed(gpu, l.y)) {
+			triangle_span_bounds(&l, (int)y, a, b);
 			draw_line(gpu, &l);
+		}
 	}
 }
 
@@ -1135,6 +1173,7 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	float u;
 	float v;
 	struct triangle flat;
+	struct triangle_edge upper, lower, full;
 	float f;
 	float min_x = triangle->x1;
 	float max_x = triangle->x1;
@@ -1219,15 +1258,25 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 		triangle->v3 = v;
 	}
 
+	if (triangle->y1 == triangle->y3)
+		return;
+
+	full = (struct triangle_edge){triangle->x1, triangle->y1,
+		triangle->x3 - triangle->x1, triangle->y3 - triangle->y1};
+	upper = (struct triangle_edge){triangle->x1, triangle->y1,
+		triangle->x2 - triangle->x1, triangle->y2 - triangle->y1};
+	lower = (struct triangle_edge){triangle->x2, triangle->y2,
+		triangle->x3 - triangle->x2, triangle->y3 - triangle->y2};
+
 	/* Draw flat bottom triangle and return if possible */
 	if (triangle->y2 == triangle->y3) {
-		draw_triangle_flat_bottom(gpu, triangle);
+		draw_triangle_flat_bottom(gpu, triangle, &full, &upper);
 		return;
 	}
 
 	/* Draw flat top triangle and return if possible */
 	if (triangle->y1 == triangle->y2) {
-		draw_triangle_flat_top(gpu, triangle);
+		draw_triangle_flat_top(gpu, triangle, &full, &lower);
 		return;
 	}
 
@@ -1262,7 +1311,7 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	flat.c3 = c;
 	flat.u3 = u;
 	flat.v3 = v;
-	draw_triangle_flat_bottom(gpu, &flat);
+	draw_triangle_flat_bottom(gpu, &flat, &full, &upper);
 
 	/* Create flat top triangle and draw it */
 	flat.x1 = triangle->x2;
@@ -1280,7 +1329,7 @@ void draw_triangle(struct gpu *gpu, struct triangle *triangle)
 	flat.c3 = triangle->c3;
 	flat.u3 = triangle->u3;
 	flat.v3 = triangle->v3;
-	draw_triangle_flat_top(gpu, &flat);
+	draw_triangle_flat_top(gpu, &flat, &full, &lower);
 }
 
 /* Raw or neutrally modulated opaque sprites with no texture window can

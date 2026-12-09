@@ -308,6 +308,31 @@ int main(void)
 	assert(read_pixel(702, 103) == 6);
 	assert(read_pixel(702, 105) == 4);
 
+	/* An additive quad must cover the shared sloped diagonal exactly
+	 * once. A 9-by-8 rectangle makes all interior shared X fractional.
+	 */
+	memory_writel(0, 0x08000003, 4);
+	gp0(0xe1000420);
+	gp0(0x2a000040);
+	gp0(XY(720, 150));
+	gp0(XY(729, 150));
+	gp0(XY(720, 158));
+	gp0(XY(729, 158));
+	for (unsigned int y = 150; y < 158; y++)
+		for (unsigned int x = 720; x < 729; x++)
+			assert(read_pixel(x, y) == 8);
+
+	/* A separated Gouraud triangle follows the same coverage rule;
+	 * the left edge is fractional and nothing outside it is touched. */
+	gp0(0x32004000);
+	gp0(XY(739, 150));
+	gp0(0x00004000);
+	gp0(XY(730, 158));
+	gp0(0x00004000);
+	gp0(XY(739, 158));
+	assert(read_pixel(737, 151) == 0);
+	assert(read_pixel(738, 151) == 0x0100);
+
 	clock_remove_all();
 	memory_region_remove_all();
 	dma_channel_remove_all();
